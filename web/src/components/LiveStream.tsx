@@ -94,7 +94,11 @@ export default function LiveStream({ cameraLabel, onFeedChange }: Props) {
           .catch(() => null);
         if (permission?.state === 'prompt' && !stopped) setFeed({ kind: 'needs-permission' });
 
-        let constraints: MediaStreamConstraints = { video: true, audio: false };
+        // Ask for full HD: Chrome opens a camera once at the first size asked
+        // for, and the stream (useStreamSender) shares it, so asking for the
+        // default 640x480 here would make the stream 640x480 too.
+        const hd = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
+        let constraints: MediaStreamConstraints = { video: hd, audio: false };
 
         if (target) {
           let cams = await videoInputs();
@@ -111,7 +115,7 @@ export default function LiveStream({ cameraLabel, onFeedChange }: Props) {
             const available = cams.map((d) => d.label).join(', ') || '(none)';
             throw new Error(`No camera matched "${target}". Available: ${available}`);
           }
-          constraints = { video: { deviceId: { exact: match.deviceId } }, audio: false };
+          constraints = { video: { ...hd, deviceId: { exact: match.deviceId } }, audio: false };
         }
 
         const stream = await navigator.mediaDevices.getUserMedia(constraints);

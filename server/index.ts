@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import multer from 'multer';
 import {
   cacheRead,
+  DATA_DIR,
   DhikrPalette,
   DHIKR_PALETTES,
   getSettings,
@@ -40,6 +41,19 @@ import {
   tickLiveSwitch,
 } from './live-switch';
 import { recordSound, SOUND_STATUSES, SoundStatus, soundDisplays } from './sound';
+import {
+  goLive,
+  noteDisplay,
+  rebaselineStreamSchedule,
+  setStreamTitle,
+  startStreamControl,
+  stopStream,
+  streamer,
+  streamOverview,
+  tickStreamSchedule,
+} from './stream-control';
+import { sanitizeStreamSchedule, STREAM_SUBTITLE_MAX, STREAM_TITLE_MAX } from './stream-schedule';
+import { youtubeAuthUrl, youtubeDisconnect, youtubeFinishAuth } from './youtube';
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -53,7 +67,16 @@ app.get('/api/health', (_req, res) => res.json({ ok: true }));
 
 app.get('/api/settings/public', (_req, res) => {
   const s = getSettings();
-  const { masjidalEmail, masjidalPassword, adminPinHash, ...publicBits } = s;
+  const {
+    masjidalEmail,
+    masjidalPassword,
+    adminPinHash,
+    streamYoutubeKey,
+    streamFacebookKey,
+    youtubeClientId,
+    youtubeClientSecret,
+    ...publicBits
+  } = s;
   res.json({
     ...publicBits,
     masjidalConfigured: !!masjidalEmail && !!masjidalPassword,
@@ -107,6 +130,87 @@ app.post('/api/live/sound', (req, res) => {
     silentFor: seconds(silentFor),
   });
   tickLiveSwitch(); // react now rather than at the next tick
+  res.json({ ok: true });
+});
+
+/* ---------- streaming to YouTube / Facebook ---------- */
+
+/**
+ * Only a display running on this PC may feed the stream: the camera and mic
+ * are attached here, and nobody else on the network can push video into it.
+ */
+function fromThisPc(req: Request): boolean {
+  const ip = req.socket.remoteAddress ?? '';
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+/** What the display burns into the stream: the title banner and the logo. */
+function streamOverlay(s: SettingsShape) {
+  return {
+    title: s.streamOverlayTitle ? s.streamTitle : '',
+    subtitle: s.streamOverlayTitle ? s.streamSubtitle : '',
+    color: s.streamOverlayColor,
+    logo: s.streamOverlayLogo && s.streamLogoFile ? `/api/stream/logo?v=${s.streamLogoVersion}` : null,
+  };
+}
+
+// Every display polls this; the one on the display PC sends the video while it says so.
+app.get('/api/stream/state', (req, res) => {
+  const local = fromThisPc(req);
+  const client = String(req.query.client ?? '').slice(0, 64);
+  if (client) noteDisplay(local, req.socket.remoteAddress ?? '');
+  const on = streamer.isOn();
+  // A preview tab or a second display tab on the PC waits while another one sends.
+  const isSource = on && local && streamer.claimSource(client);
+  res.json({ on, isSource, overlay: on ? streamOverlay(getSettings()) : null });
+});
+
+app.post(
+  '/api/stream/chunk',
+  express.raw({ type: 'application/octet-stream', limit: '25mb' }),
+  async (req, res) => {
+    if (!fromThisPc(req)) {
+      res.status(403).json({ error: 'only the display on this PC can send video' });
+      return;
+    }
+    const client = String(req.header('x-stream-client') ?? '');
+    const session = String(req.header('x-stream-session') ?? '');
+    const seq = Number(req.header('x-stream-seq'));
+    if (!client || client.length > 64 || !session || session.length > 64 || !Number.isInteger(seq) || seq < 0) {
+      res.status(400).json({ error: 'bad client, session or seq' });
+      return;
+    }
+    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const r = await streamer.acceptChunk(
+      { client, session, seq, hasAudio: req.header('x-stream-audio') !== '0' },
+      body,
+    );
+    if (!r.ok) {
+      res.status(409).json({ error: r.reason, on: streamer.isOn(), busy: !!r.busy });
+      return;
+    }
+    res.json({ ok: true });
+  },
+);
+
+app.get('/api/stream/logo', (_req, res) => {
+  const { streamLogoFile } = getSettings();
+  const file = streamLogoFile ? path.join(DATA_DIR, streamLogoFile) : '';
+  if (!file || !fs.existsSync(file)) {
+    res.status(404).json({ error: 'no logo' });
+    return;
+  }
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.sendFile(file);
+});
+
+app.post('/api/stream/source-status', (req, res) => {
+  if (!fromThisPc(req)) {
+    res.status(403).json({ error: 'only the display on this PC can report' });
+    return;
+  }
+  const { error } = req.body ?? {};
+  streamer.reportSourceError(typeof error === 'string' ? error : undefined);
   res.json({ ok: true });
 });
 
@@ -359,6 +463,93 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     res.status(400).json({ error: 'smartSwitchEnabled must be a boolean' });
     return;
   }
+  // Streaming is started and stopped with its own endpoints, not saved settings;
+  // the logo with its upload endpoint.
+  delete (body as Record<string, unknown>).streamOn;
+  delete (body as Record<string, unknown>).streamLogoFile;
+  delete (body as Record<string, unknown>).streamLogoVersion;
+  for (const key of [
+    'streamScheduleEnabled',
+    'streamOverlayTitle',
+    'streamOverlayLogo',
+  ] as const) {
+    if (body[key] !== undefined && typeof body[key] !== 'boolean') {
+      res.status(400).json({ error: `${key} must be a boolean` });
+      return;
+    }
+  }
+  for (const [key, max] of [
+    ['streamTitle', STREAM_TITLE_MAX],
+    ['streamSubtitle', STREAM_SUBTITLE_MAX],
+  ] as const) {
+    if (body[key] === undefined) continue;
+    const v = String(body[key]).replace(/\s+/g, ' ').trim();
+    if (v.length > max) {
+      res.status(400).json({ error: `${key} must be at most ${max} characters` });
+      return;
+    }
+    body[key] = v;
+  }
+  if (body.streamTitle !== undefined && !body.streamTitle) {
+    res.status(400).json({ error: 'The stream needs a title' });
+    return;
+  }
+  if (body.streamSchedule !== undefined) {
+    try {
+      body.streamSchedule = sanitizeStreamSchedule(body.streamSchedule);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+  }
+  if (body.streamOverlayColor !== undefined && !/^#[0-9a-f]{6}$/i.test(String(body.streamOverlayColor))) {
+    res.status(400).json({ error: 'streamOverlayColor must be a #rrggbb colour' });
+    return;
+  }
+  if (
+    body.streamYoutubePrivacy !== undefined &&
+    !['public', 'unlisted', 'private'].includes(body.streamYoutubePrivacy)
+  ) {
+    res.status(400).json({ error: 'streamYoutubePrivacy must be public, unlisted or private' });
+    return;
+  }
+  for (const key of ['youtubeClientId', 'youtubeClientSecret'] as const) {
+    if (body[key] === undefined) continue;
+    const v = String(body[key]).trim();
+    if (/\s/.test(v) || v.length > 300) {
+      res.status(400).json({ error: `${key} must be a single value without spaces` });
+      return;
+    }
+    body[key] = v;
+  }
+  if (body.streamQuality !== undefined && !['720p', '1080p'].includes(body.streamQuality)) {
+    res.status(400).json({ error: 'streamQuality must be 720p or 1080p' });
+    return;
+  }
+  for (const key of ['streamYoutubeEnabled', 'streamFacebookEnabled'] as const) {
+    if (body[key] !== undefined && typeof body[key] !== 'boolean') {
+      res.status(400).json({ error: `${key} must be a boolean` });
+      return;
+    }
+  }
+  for (const key of ['streamYoutubeUrl', 'streamFacebookUrl'] as const) {
+    if (body[key] === undefined) continue;
+    const v = String(body[key]).trim();
+    if (!/^rtmps?:\/\/[^\s]+$/i.test(v) || v.length > 300) {
+      res.status(400).json({ error: `${key} must be an rtmp:// or rtmps:// address` });
+      return;
+    }
+    body[key] = v;
+  }
+  for (const key of ['streamYoutubeKey', 'streamFacebookKey'] as const) {
+    if (body[key] === undefined) continue;
+    const v = String(body[key]).trim();
+    if (/\s/.test(v) || v.length > 500) {
+      res.status(400).json({ error: `${key} must be a single stream key without spaces` });
+      return;
+    }
+    body[key] = v;
+  }
   // Setting liveMode here counts as a button press; only the automations mark it otherwise.
   delete (body as Record<string, unknown>).liveModeChangedAt;
   if (body.liveMode !== undefined) body.liveModeSource = 'manual';
@@ -372,6 +563,14 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
   ) {
     rebaselineLiveSchedule();
     tickLiveSwitch();
+  }
+  if (
+    body.streamSchedule !== undefined ||
+    body.streamScheduleEnabled !== undefined ||
+    body.timezone !== undefined
+  ) {
+    rebaselineStreamSchedule();
+    tickStreamSchedule();
   }
   const { adminPinHash, ...safe } = next;
   res.json(safe);
@@ -446,6 +645,130 @@ app.get('/api/admin/smart-switch', requireAdmin, (_req, res) => {
     liveMode: s.liveMode,
     liveModeSource: s.liveModeSource,
   });
+});
+
+app.get('/api/admin/stream', requireAdmin, (_req, res) => {
+  res.json(streamOverview());
+});
+
+app.post('/api/admin/stream/start', requireAdmin, (_req, res) => {
+  try {
+    goLive('admin');
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+    return;
+  }
+  res.json(streamOverview());
+});
+
+app.post('/api/admin/stream/stop', requireAdmin, (_req, res) => {
+  stopStream('admin');
+  res.json(streamOverview());
+});
+
+// Title + second line together; while live this also renames the YouTube broadcast.
+app.post('/api/admin/stream/title', requireAdmin, async (req, res) => {
+  const title = String(req.body?.title ?? '').replace(/\s+/g, ' ').trim();
+  const subtitle = String(req.body?.subtitle ?? '').replace(/\s+/g, ' ').trim();
+  if (!title || title.length > STREAM_TITLE_MAX || subtitle.length > STREAM_SUBTITLE_MAX) {
+    res.status(400).json({
+      error: `The title is needed (up to ${STREAM_TITLE_MAX} characters); the second line can have up to ${STREAM_SUBTITLE_MAX}.`,
+    });
+    return;
+  }
+  const warning = await setStreamTitle(title, subtitle);
+  res.json({ ...streamOverview(), warning });
+});
+
+const LOGO_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
+const logoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+});
+
+app.post('/api/admin/stream/logo', requireAdmin, logoUpload.single('logo'), (req, res) => {
+  const file = req.file;
+  const ext = file ? LOGO_TYPES[file.mimetype] : undefined;
+  if (!file || !ext) {
+    res.status(400).json({ error: 'Choose a PNG, JPEG or WebP image (PNG with a transparent background looks best).' });
+    return;
+  }
+  const name = `stream-logo.${ext}`;
+  const old = getSettings().streamLogoFile;
+  fs.writeFileSync(path.join(DATA_DIR, name), file.buffer);
+  if (old && old !== name) fs.rmSync(path.join(DATA_DIR, old), { force: true });
+  saveSettings({ streamLogoFile: name, streamLogoVersion: Date.now() });
+  res.json({ ok: true });
+});
+
+app.delete('/api/admin/stream/logo', requireAdmin, (_req, res) => {
+  const old = getSettings().streamLogoFile;
+  if (old) fs.rmSync(path.join(DATA_DIR, old), { force: true });
+  saveSettings({ streamLogoFile: '', streamLogoVersion: Date.now() });
+  res.json({ ok: true });
+});
+
+/* ---------- YouTube account ---------- */
+
+// Google sends the browser back here after sign-in. A loopback address is the
+// only kind a Desktop-app OAuth client accepts without registering it, so this
+// only loads in a browser on the display PC; elsewhere, Admin takes the
+// address pasted in (/api/admin/youtube/finish).
+const YOUTUBE_REDIRECT = `http://127.0.0.1:${PORT}/api/youtube/callback`;
+
+app.post('/api/admin/youtube/connect', requireAdmin, (_req, res) => {
+  try {
+    res.json({ url: youtubeAuthUrl(YOUTUBE_REDIRECT), redirect: YOUTUBE_REDIRECT });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+  }
+});
+
+app.get('/api/youtube/callback', async (req, res) => {
+  // No admin cookie needed: the one-time `state` was issued to a signed-in admin.
+  let heading = 'YouTube connected';
+  let detail = 'You can close this tab and go back to Admin → Live Stream.';
+  try {
+    const r = await youtubeFinishAuth({
+      code: typeof req.query.code === 'string' ? req.query.code : undefined,
+      state: typeof req.query.state === 'string' ? req.query.state : undefined,
+      error: typeof req.query.error === 'string' ? req.query.error : undefined,
+    });
+    detail = `Connected to the channel “${r.channelTitle}”. ${detail}`;
+  } catch (error) {
+    heading = 'YouTube was not connected';
+    detail = error instanceof Error ? error.message : String(error);
+  }
+  res.type('html').send(
+    `<!doctype html><meta charset="utf-8"><title>${escapeHtml(heading)}</title>` +
+      `<body style="font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;display:grid;place-items:center;height:100vh;margin:0">` +
+      `<div style="max-width:32rem;text-align:center"><h1>${escapeHtml(heading)}</h1><p>${escapeHtml(detail)}</p></div>`,
+  );
+});
+
+app.post('/api/admin/youtube/finish', requireAdmin, async (req, res) => {
+  let returned: URL;
+  try {
+    returned = new URL(String(req.body?.url ?? '').trim());
+  } catch {
+    res.status(400).json({ error: 'Paste the whole address from the tab that failed to load.' });
+    return;
+  }
+  try {
+    const r = await youtubeFinishAuth({
+      code: returned.searchParams.get('code') ?? undefined,
+      state: returned.searchParams.get('state') ?? undefined,
+      error: returned.searchParams.get('error') ?? undefined,
+    });
+    res.json({ ok: true, channelTitle: r.channelTitle });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+  }
+});
+
+app.post('/api/admin/youtube/disconnect', requireAdmin, (_req, res) => {
+  youtubeDisconnect();
+  res.json({ ok: true });
 });
 
 app.post('/api/admin/sync', requireAdmin, async (_req, res) => {
@@ -529,10 +852,16 @@ if (WEB_DIST) {
 
 /* ---------- start ---------- */
 
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
 app.listen(PORT, () => {
   console.log(`[manarah-screen] listening on http://localhost:${PORT}`);
   scheduleDailySync();
   startLiveSwitch();
+  // Picks a stream back up after a restart, then follows the stream schedule.
+  startStreamControl();
   const settings = getSettings();
   const hasConfiguredSource =
     ((settings.prayerTimesSource === 'masjidal' || settings.slidesSource === 'masjidal') &&

@@ -17,6 +17,7 @@ ManarahScreen is a kiosk web app for masjid monitors. It shows today's prayer ti
 - Daily and on-demand sync. Remote slides are cached locally for offline use.
 - Drop image/video files into `slides/` — they appear automatically.
 - PIN-protected `/admin` settings page.
+- Live streaming to YouTube and/or a Facebook Page from the display PC itself — no Restream/StreamYard and no cloud server — with a title banner, logo and stream schedule. See [Live streaming](#live-streaming).
 
 ## Setup
 
@@ -40,6 +41,48 @@ Then launch Chrome against the display URL:
 ```bash
 chrome --kiosk http://localhost:4000/
 ```
+
+## Live streaming
+
+Admin → **Live Stream** sends the display's camera (the same input as the live feed, e.g. NDI) and its microphone to YouTube, a Facebook Page, or both, with the stream title in a banner at the bottom left and the masjid logo at the top right.
+
+How it works: the display page (open in Chrome **on the display PC**, at `http://localhost:4000/`) records the camera and mic, draws the title banner and logo onto the video, and hands the recording to the local server. The server encodes it once with FFmpeg and pushes a copy to each platform over RTMPS. If one platform drops, only that one reconnects. Only a display opened on the PC itself (localhost) is accepted as the source, and only one tab there sends at a time; `/?test=…` preview tabs never do.
+
+### Setup, once
+
+1. `npm install` on the display PC (downloads FFmpeg via `ffmpeg-static`).
+2. **Facebook Page** (optional): facebook.com/live/producer → your Page → Streaming software → Advanced settings → turn on *Persistent stream key*. Paste the server URL and stream key into Admin → Live Stream → Facebook Page.
+3. **YouTube** (optional): either paste the stream key from YouTube Studio (title and privacy then come from YouTube Studio), or connect the YouTube account so Admin chooses them (below).
+4. Upload the logo and pick the banner colour under *Title banner and logo on the stream*. The preview shows what viewers will see.
+
+### Connect YouTube (title and public / unlisted / private from Admin)
+
+With the account connected, every stream becomes its own YouTube video with the stream title and the privacy chosen in Admin. It starts by itself when the video arrives and ends when the stream stops. A stream that never received video is deleted rather than left as an empty "upcoming" video.
+
+1. console.cloud.google.com, signed in with the Google account that manages the channel → create a project (any name).
+2. APIs & Services → Library → **YouTube Data API v3** → Enable.
+3. OAuth consent screen (Google Auth Platform): user type **External**, app name and your email. Under *Audience* press **Publish app** ("In production"). Otherwise Google signs you out every 7 days. No review is needed for your own use.
+4. *Clients* → Create client → type **Desktop app**. Paste the client ID and secret into Admin → Live Stream → YouTube and press Save.
+5. Press **Connect YouTube account**, sign in, pick the masjid's channel, and allow access. Google will say the app isn't verified: choose Advanced → Go to *(app name)*.
+   - Best done in Chrome on the display PC: the last page says "YouTube connected".
+   - From another computer, that last page can't load ("This site can't be reached"). Copy its whole address from the address bar into the box Admin shows, then press Finish.
+6. The channel must be allowed to live stream (youtube.com/features; the first time can take up to 24 hours).
+
+Each stream uses about 150 of the 10,000 free daily API units. If creating the broadcast fails and a stream key is saved, YouTube falls back to the key and Admin says why.
+
+### Going live
+
+- **By hand:** set the title (and an optional second line, e.g. the speaker) and press **Go live**. Saving a new title while live changes the banner within seconds, and also renames the YouTube video when the account is connected. Press **Stop stream** when done.
+- **On a schedule:** under *Stream schedule*, add slots that repeat every week (e.g. Friday 12:15–13:00) or happen on one date, each with its own title. At the start of a slot the stream goes live with that title; at the end it stops. Go live and Stop still work in between. Back-to-back or overlapping slots run as one stream, and the title follows the newest slot.
+
+### Notes
+
+- Upload needed: roughly 7 Mbit/s at 720p or 10 Mbit/s at 1080p for both platforms (one copy each).
+- If the server restarts while streaming, it resumes on its own (on the same YouTube video when the account is connected).
+- If the display has no microphone, the stream carries silence (platforms expect a sound track) and the status box says so.
+- If the camera or recording freezes, the display restarts the recording by itself within about 10 seconds.
+- Facebook sometimes waits for someone to press **Go live** in Live Producer after the preview appears. Check on the first test stream.
+- Troubleshooting on the display PC: in Chrome's DevTools console, `__manarahStream` shows recordings, frames and recent restarts.
 
 ## Notes
 

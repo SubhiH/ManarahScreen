@@ -1,4 +1,4 @@
-import type { PublicSettings, TodayPrayerPayload, UnifiedSlide } from './types';
+import type { PublicSettings, StreamSlot, StreamStatus, TodayPrayerPayload, UnifiedSlide } from './types';
 
 async function j<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { credentials: 'include', ...init });
@@ -46,6 +46,26 @@ export const api = {
         masjidalEmail: string;
         masjidalPassword: string;
         adminConfigured: boolean;
+        streamOn: boolean;
+        streamQuality: '720p' | '1080p';
+        streamYoutubeEnabled: boolean;
+        streamYoutubeUrl: string;
+        streamYoutubeKey: string;
+        streamFacebookEnabled: boolean;
+        streamFacebookUrl: string;
+        streamFacebookKey: string;
+        streamTitle: string;
+        streamSubtitle: string;
+        streamScheduleEnabled: boolean;
+        streamSchedule: StreamSlot[];
+        streamOverlayTitle: boolean;
+        streamOverlayLogo: boolean;
+        streamOverlayColor: string;
+        streamLogoFile: string;
+        streamLogoVersion: number;
+        streamYoutubePrivacy: 'public' | 'unlisted' | 'private';
+        youtubeClientId: string;
+        youtubeClientSecret: string;
       }
     >('/api/admin/settings'),
   adminPutSettings: (patch: Record<string, unknown>) =>
@@ -105,6 +125,30 @@ export const api = {
       liveMode: boolean;
       liveModeSource: 'manual' | 'schedule' | 'smart';
     }>('/api/admin/smart-switch'),
+  adminStream: () => j<StreamStatus>('/api/admin/stream'),
+  adminStreamStart: () => j<StreamStatus>('/api/admin/stream/start', { method: 'POST' }),
+  adminStreamStop: () => j<StreamStatus>('/api/admin/stream/stop', { method: 'POST' }),
+  adminStreamTitle: (title: string, subtitle: string) =>
+    j<StreamStatus & { warning?: string }>('/api/admin/stream/title', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, subtitle }),
+    }),
+  adminStreamLogoUpload: (file: File) => {
+    const fd = new FormData();
+    fd.append('logo', file);
+    return j<{ ok: true }>('/api/admin/stream/logo', { method: 'POST', body: fd });
+  },
+  adminStreamLogoDelete: () => j<{ ok: true }>('/api/admin/stream/logo', { method: 'DELETE' }),
+  adminYoutubeConnect: () =>
+    j<{ url: string; redirect: string }>('/api/admin/youtube/connect', { method: 'POST' }),
+  adminYoutubeFinish: (url: string) =>
+    j<{ ok: true; channelTitle: string }>('/api/admin/youtube/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    }),
+  adminYoutubeDisconnect: () => j<{ ok: true }>('/api/admin/youtube/disconnect', { method: 'POST' }),
   adminSlides: () => j<{ slides: UnifiedSlide[] }>('/api/admin/slides'),
   adminUpdateSlide: (
     id: string,

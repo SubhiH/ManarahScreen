@@ -8,7 +8,21 @@ import {
   DHIKR_PALETTE_KEYS,
   DHIKR_PALETTES,
 } from '@/lib/dhikrPalettes';
-import type { LiveSlot, PostPrayerDhikr, UnifiedSlide } from '@/lib/types';
+import { DateTime } from 'luxon';
+import {
+  drawStreamOverlay,
+  loadOverlayFonts,
+  loadOverlayLogo,
+} from '@/lib/streamOverlay';
+import type {
+  LiveSlot,
+  PostPrayerDhikr,
+  StreamDestinationStatus,
+  StreamOverlay,
+  StreamSlot,
+  StreamStatus,
+  UnifiedSlide,
+} from '@/lib/types';
 
 export default function Admin() {
   const statusQ = useQuery({ queryKey: ['admin-status'], queryFn: () => api.adminStatus() });
@@ -121,12 +135,13 @@ function LoginPin() {
 
 /* ---------- main panel ---------- */
 
-type Tab = 'sources' | 'layout' | 'prayer' | 'slides' | 'sync' | 'security';
+type Tab = 'sources' | 'layout' | 'prayer' | 'slides' | 'stream' | 'sync' | 'security';
 const TABS: { key: Tab; label: string }[] = [
   { key: 'sources', label: 'Data Sources' },
   { key: 'layout', label: 'Layout' },
   { key: 'prayer', label: 'Prayer Display' },
   { key: 'slides', label: 'Slides' },
+  { key: 'stream', label: 'Live Stream' },
   { key: 'sync', label: 'Sync' },
   { key: 'security', label: 'Security' },
 ];
@@ -196,6 +211,7 @@ function AdminPanel() {
         {tab === 'layout' && <LayoutTab s={s} save={save} />}
         {tab === 'prayer' && <PrayerTab s={s} save={save} />}
         {tab === 'slides' && <SlidesTab />}
+        {tab === 'stream' && <StreamTab s={s} save={save} />}
         {tab === 'sync' && <SyncTab s={s} save={save} />}
         {tab === 'security' && <SecurityTab />}
       </main>
@@ -666,6 +682,959 @@ function LiveScheduleCard({ s, save }: { s: SettingsState; save: SaveFn }) {
         </button>
       </div>
     </Card>
+  );
+}
+
+/* ---------- live stream ---------- */
+
+const DEST_STATE_TEXT: Record<StreamDestinationStatus['state'], string> = {
+  preparing: 'Preparing…',
+  idle: 'Waiting',
+  connecting: 'Connecting…',
+  live: 'Live',
+  retrying: 'Reconnecting…',
+  error: 'Not streaming',
+};
+
+const btnPrimary =
+  'rounded-md bg-theme-accent px-4 py-2 text-sm font-semibold text-theme-accent-contrast hover:brightness-110 disabled:opacity-40';
+const btnSecondary =
+  'rounded-md border border-theme-border/10 px-4 py-2 text-sm font-semibold text-theme-text/90 hover:bg-theme-border/5 disabled:opacity-40';
+
+function resultCls(result: string) {
+  return cn(
+    'text-sm',
+    result.startsWith('✓') ? 'text-emerald-400' : result.startsWith('⚠') ? 'text-amber-400' : 'text-red-400',
+  );
+}
+
+function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
+  const statusQ = useQuery({
+    queryKey: ['admin-stream'],
+    queryFn: () => api.adminStream(),
+    refetchInterval: 2_000,
+  });
+  const st = statusQ.data;
+
+  return (
+    <>
+      <GoLiveCard s={s} st={st} />
+      <StreamScheduleCard s={s} save={save} />
+      <StreamOverlayCard s={s} save={save} title={st?.title ?? s.streamTitle} subtitle={st?.subtitle ?? s.streamSubtitle} />
+      <YoutubeCard s={s} save={save} st={st} />
+      <Card title="Facebook Page">
+        <Field label="Stream to Facebook">
+          <Toggle value={s.streamFacebookEnabled} onChange={(v) => save({ streamFacebookEnabled: v })} />
+        </Field>
+        <div className="text-xs text-theme-text-dim/70">
+          facebook.com/live/producer → choose your Page → Streaming software. Turn on “Persistent stream key” under
+          Advanced settings so the key stays the same, then copy the Server URL and Stream key. The Facebook post's
+          title is set there; the title banner (above) shows on the video itself. If the Page doesn't show the stream as
+          live by itself, press Go live in Live Producer once the preview appears.
+        </div>
+        <StreamKeyFields s={s} urlKey="streamFacebookUrl" keyKey="streamFacebookKey" />
+      </Card>
+
+      <Card title="Quality">
+        <Field
+          label="Resolution"
+          hint="The display PC uploads one copy per platform. 720p needs about 7 Mbit/s of upload for both, 1080p about 10 Mbit/s. Applies the next time the stream starts."
+        >
+          <div className="flex gap-2">
+            {(['720p', '1080p'] as const).map((q) => (
+              <button
+                key={q}
+                type="button"
+                onClick={() => save({ streamQuality: q })}
+                className={cn(
+                  'rounded-md border px-4 py-2 text-sm font-semibold',
+                  s.streamQuality === q
+                    ? 'border-theme-accent bg-theme-accent/10 text-theme-accent'
+                    : 'border-theme-border/10 text-theme-text-dim hover:bg-theme-border/5',
+                )}
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        </Field>
+      </Card>
+    </>
+  );
+}
+
+function fmtWhen(ms: number, tz: string, withDay = true) {
+  return DateTime.fromMillis(ms, { zone: tz }).toFormat(withDay ? 'ccc d LLL · h:mm a' : 'h:mm a');
+}
+
+function GoLiveCard({ s, st }: { s: SettingsState; st?: StreamStatus }) {
+  const qc = useQueryClient();
+  const [actionError, setActionError] = useState<string>();
+  const done = (next: StreamStatus) => qc.setQueryData(['admin-stream'], next);
+  const startM = useMutation({
+    mutationFn: () => api.adminStreamStart(),
+    onMutate: () => setActionError(undefined),
+    onSuccess: done,
+    onError: (e: Error) => setActionError(e.message),
+  });
+  const stopM = useMutation({
+    mutationFn: () => api.adminStreamStop(),
+    onMutate: () => setActionError(undefined),
+    onSuccess: done,
+    onError: (e: Error) => setActionError(e.message),
+  });
+
+  const on = st?.on ?? s.streamOn;
+  const ready =
+    (s.streamYoutubeEnabled && (!!st?.youtube.connected || !!s.streamYoutubeKey)) ||
+    (s.streamFacebookEnabled && !!s.streamFacebookKey);
+  const sched = st?.schedule;
+
+  return (
+    <Card title="Go live">
+      <div className="text-sm text-theme-text-dim">
+        Streams the display's camera and microphone to YouTube and your Facebook Page, straight from the display PC,
+        with the title and logo on the video. The display page must be open on that PC (http://localhost:4000/).
+      </div>
+
+      <StreamTitleEditor serverTitle={st?.title ?? s.streamTitle} serverSubtitle={st?.subtitle ?? s.streamSubtitle} on={on} />
+
+      <div className="flex flex-wrap items-center gap-3">
+        {on ? (
+          <button
+            type="button"
+            onClick={() => stopM.mutate()}
+            disabled={stopM.isPending}
+            className="rounded-md bg-red-600 px-5 py-2.5 font-semibold text-white hover:brightness-110 disabled:opacity-50"
+          >
+            {stopM.isPending ? 'Stopping…' : '■ Stop stream'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => startM.mutate()}
+            disabled={startM.isPending || !ready}
+            className="rounded-md bg-theme-accent px-5 py-2.5 font-semibold text-theme-accent-contrast hover:brightness-110 disabled:opacity-40"
+          >
+            {startM.isPending ? 'Starting…' : '● Go live'}
+          </button>
+        )}
+        {!ready && !on && (
+          <span className="text-sm text-theme-text-dim">Connect YouTube or add a stream key below first.</span>
+        )}
+        {actionError && <span className="text-sm text-red-400">{actionError}</span>}
+      </div>
+
+      {s.streamScheduleEnabled && (sched?.current || sched?.next || sched?.note) && (
+        <div className="flex flex-col gap-1 text-sm text-theme-text-dim">
+          {sched.current && (
+            <span>
+              Scheduled now{sched.current.title ? `: “${sched.current.title}”` : ''} — stops at{' '}
+              {fmtWhen(sched.current.end, s.timezone, false)}.
+            </span>
+          )}
+          {sched.next && (
+            <span>
+              Next scheduled: {fmtWhen(sched.next.start, s.timezone)}
+              {sched.next.title ? ` — “${sched.next.title}”` : ''}
+            </span>
+          )}
+          {sched.note && <span className="text-red-400">{sched.note}</span>}
+        </div>
+      )}
+
+      {on && st && (
+        <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
+          <StatusRow tone={st.receiving ? 'ok' : 'wait'} label="Display PC" text={sourceText(st)} />
+          {st.receiving && st.sourceError && <span className="text-xs text-amber-400">{st.sourceError}</span>}
+          {st.encoder.error && !st.receiving && <span className="text-xs text-red-400">{st.encoder.error}</span>}
+          {st.destinations.map((d) => (
+            <StatusRow
+              key={d.id}
+              tone={d.state === 'live' ? 'ok' : d.state === 'error' ? 'bad' : 'wait'}
+              label={d.label}
+              text={
+                d.state === 'live' && d.liveSince
+                  ? `Live for ${fmtDuration((Date.now() - d.liveSince) / 1000)}`
+                  : d.message ?? DEST_STATE_TEXT[d.state]
+              }
+              link={d.watchUrl}
+            />
+          ))}
+          {st.youtube.note && <span className="text-xs text-amber-400">{st.youtube.note}</span>}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function sourceText(st: StreamStatus): string {
+  if (st.receiving) {
+    return [
+      'Sending video',
+      st.encoder.fps ? `${st.encoder.fps} fps` : '',
+      st.encoder.speed ?? '',
+      st.silentAudio ? 'no microphone, so the stream is silent' : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  }
+  if (st.sourceError) return st.sourceError;
+  if (st.displayOpen) {
+    return st.lastChunkAgo === null
+      ? 'Display page found — starting the camera (a few seconds)…'
+      : `No video for ${st.lastChunkAgo}s — the display page is restarting the recording…`;
+  }
+  if (st.otherDisplay) {
+    return `The display page isn't open on the display PC itself. Only the one opened there at http://localhost:4000/ can send video (a display at ${st.otherDisplay} is open, but it can't).`;
+  }
+  return st.lastChunkAgo === null
+    ? 'Waiting for the display page on the display PC (http://localhost:4000/)…'
+    : `No video for ${st.lastChunkAgo}s — is the display page still open on the display PC?`;
+}
+
+function StatusRow({
+  tone,
+  label,
+  text,
+  link,
+}: {
+  tone: 'ok' | 'wait' | 'bad';
+  label: string;
+  text: string;
+  link?: string;
+}) {
+  return (
+    <div className="flex items-start gap-2">
+      <span
+        className={cn(
+          'mt-1.5 h-2 w-2 shrink-0 rounded-full',
+          tone === 'ok' ? 'bg-emerald-400' : tone === 'bad' ? 'bg-red-400' : 'bg-amber-400',
+        )}
+      />
+      <span className="w-28 shrink-0 font-medium text-theme-text/90">{label}</span>
+      <span className="text-theme-text-dim">
+        {text}
+        {link && (
+          <>
+            {' · '}
+            <a href={link} target="_blank" rel="noreferrer" className="text-theme-accent hover:underline">
+              Watch ↗
+            </a>
+          </>
+        )}
+      </span>
+    </div>
+  );
+}
+
+function StreamTitleEditor({
+  serverTitle,
+  serverSubtitle,
+  on,
+}: {
+  serverTitle: string;
+  serverSubtitle: string;
+  on: boolean;
+}) {
+  const qc = useQueryClient();
+  const [title, setTitle] = useState(serverTitle);
+  const [subtitle, setSubtitle] = useState(serverSubtitle);
+  const [result, setResult] = useState<string>();
+  const editedRef = useRef(false);
+
+  // The schedule changes the title too: follow it unless the admin is typing.
+  useEffect(() => {
+    if (editedRef.current) return;
+    setTitle(serverTitle);
+    setSubtitle(serverSubtitle);
+  }, [serverTitle, serverSubtitle]);
+
+  const saveM = useMutation({
+    mutationFn: () => api.adminStreamTitle(title, subtitle),
+    onMutate: () => setResult(undefined),
+    onSuccess: (r) => {
+      editedRef.current = false;
+      setResult(r.warning ? `⚠ ${r.warning}` : '✓ Saved');
+      qc.setQueryData(['admin-stream'], r);
+      qc.invalidateQueries({ queryKey: ['admin-settings'] });
+    },
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const dirty = title !== serverTitle || subtitle !== serverSubtitle;
+  const edit = (set: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => {
+    editedRef.current = true;
+    set(e.target.value);
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="grid gap-3 md:grid-cols-2">
+        <Field label="Title" hint="On the video's banner, and the YouTube video title.">
+          <input className={inputCls} dir="auto" value={title} maxLength={100} onChange={edit(setTitle)} />
+        </Field>
+        <Field label="Second line (optional)" hint="Under the title on the banner, e.g. the speaker.">
+          <input className={inputCls} dir="auto" value={subtitle} maxLength={120} onChange={edit(setSubtitle)} />
+        </Field>
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => saveM.mutate()}
+          disabled={!dirty || !title.trim() || saveM.isPending}
+          className={btnPrimary}
+        >
+          {on ? 'Update on the stream' : 'Save title'}
+        </button>
+        {result && <span className={resultCls(result)}>{result}</span>}
+        {on && dirty && (
+          <span className="text-xs text-theme-text-dim/70">
+            Changes the banner within a few seconds, and the YouTube title when the account is connected.
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ----- stream schedule ----- */
+
+function streamSlotProblem(slot: StreamSlot): string | null {
+  if (slot.date !== undefined && !slot.date) return 'Pick a date';
+  if (!slot.start || !slot.end) return 'Set both times';
+  if (slot.end <= slot.start) return 'End must be after start';
+  return null;
+}
+
+function StreamScheduleCard({ s, save }: { s: SettingsState; save: SaveFn }) {
+  const qc = useQueryClient();
+  const [slots, setSlots] = useState<StreamSlot[]>(s.streamSchedule);
+  const [edited, setEdited] = useState(false);
+  const [result, setResult] = useState<string>();
+  const editedRef = useRef(false);
+  const today = DateTime.now().setZone(s.timezone).toISODate() ?? '';
+
+  useEffect(() => {
+    if (editedRef.current) return;
+    setSlots(s.streamSchedule);
+  }, [s.streamSchedule]);
+
+  const markEdited = () => {
+    editedRef.current = true;
+    setEdited(true);
+    setResult(undefined);
+  };
+  const update = (index: number, patch: Partial<StreamSlot>) => {
+    markEdited();
+    setSlots((prev) => prev.map((slot, i) => (i === index ? { ...slot, ...patch } : slot)));
+  };
+  const saveM = useMutation({
+    mutationFn: (next: StreamSlot[]) => api.adminPutSettings({ streamSchedule: next }),
+    onSuccess: () => {
+      editedRef.current = false;
+      setEdited(false);
+      setResult('✓ Saved');
+      qc.invalidateQueries({ queryKey: ['admin-settings'] });
+      qc.invalidateQueries({ queryKey: ['admin-stream'] });
+    },
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const hasProblem = slots.some((slot) => streamSlotProblem(slot) !== null);
+
+  return (
+    <Card title="Stream schedule">
+      <Field
+        label="Start and stop the stream automatically"
+        hint="At the start of each slot the stream goes live with that slot's title; at the end it stops. Go live and Stop still work in between. If a slot starts while already live, the stream carries on with the slot's title."
+      >
+        <Toggle value={s.streamScheduleEnabled} onChange={(v) => save({ streamScheduleEnabled: v })} />
+      </Field>
+
+      <div className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-sm font-medium text-theme-text-dim">Slots · {s.timezone} time</span>
+          {edited && <span className="text-xs font-semibold text-theme-accent">Unsaved changes</span>}
+        </div>
+        {slots.length === 0 && (
+          <div className="text-sm text-theme-text-dim/70">No slots — the stream only starts when someone presses Go live.</div>
+        )}
+        {slots.map((slot, i) => {
+          const problem = streamSlotProblem(slot);
+          const once = slot.date !== undefined;
+          const past = once && !!slot.date && slot.date < today;
+          return (
+            <div
+              key={i}
+              className={cn(
+                'flex flex-col gap-2 rounded-md border border-theme-border/10 p-3',
+                past && 'opacity-60',
+              )}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  className={inputCls}
+                  value={once ? 'once' : String(slot.day ?? 5)}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    update(
+                      i,
+                      v === 'once' ? { date: slot.date || today, day: undefined } : { day: Number(v), date: undefined },
+                    );
+                  }}
+                  aria-label={`Slot ${i + 1} repeat`}
+                >
+                  {WEEKDAYS.map((name, d) => (
+                    <option key={name} value={d + 1}>
+                      Every {name}
+                    </option>
+                  ))}
+                  <option value="once">One date</option>
+                </select>
+                {once && (
+                  <input
+                    type="date"
+                    className={inputCls}
+                    value={slot.date ?? ''}
+                    onChange={(e) => update(i, { date: e.target.value })}
+                    aria-label={`Slot ${i + 1} date`}
+                  />
+                )}
+                <input
+                  type="time"
+                  className={inputCls}
+                  value={slot.start}
+                  onChange={(e) => update(i, { start: e.target.value })}
+                  aria-label={`Slot ${i + 1} start`}
+                />
+                <span className="text-sm text-theme-text-dim">to</span>
+                <input
+                  type="time"
+                  className={inputCls}
+                  value={slot.end}
+                  onChange={(e) => update(i, { end: e.target.value })}
+                  aria-label={`Slot ${i + 1} end`}
+                />
+                <IconBtn
+                  label="Remove slot"
+                  onClick={() => {
+                    markEdited();
+                    setSlots((prev) => prev.filter((_, j) => j !== i));
+                  }}
+                >
+                  ✕
+                </IconBtn>
+                {problem && <span className="text-xs text-red-400">{problem}</span>}
+                {past && <span className="text-xs text-theme-text-dim">Past — remove when you like</span>}
+              </div>
+              <div className="grid gap-2 md:grid-cols-2">
+                <input
+                  className={inputCls}
+                  dir="auto"
+                  value={slot.title}
+                  maxLength={100}
+                  placeholder="Title (empty = keep the current title)"
+                  onChange={(e) => update(i, { title: e.target.value })}
+                  aria-label={`Slot ${i + 1} title`}
+                />
+                <input
+                  className={inputCls}
+                  dir="auto"
+                  value={slot.subtitle}
+                  maxLength={120}
+                  placeholder="Second line, e.g. the speaker (optional)"
+                  onChange={(e) => update(i, { subtitle: e.target.value })}
+                  aria-label={`Slot ${i + 1} second line`}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            markEdited();
+            const last = slots[slots.length - 1];
+            setSlots((prev) => [
+              ...prev,
+              last?.date !== undefined
+                ? { date: last.date, start: '', end: '', title: '', subtitle: '' }
+                : { day: last?.day ?? 5, start: '', end: '', title: '', subtitle: '' },
+            ]);
+          }}
+          className={btnSecondary}
+        >
+          + Add slot
+        </button>
+        <button
+          type="button"
+          onClick={() => saveM.mutate(slots)}
+          disabled={!edited || hasProblem || saveM.isPending}
+          className={btnPrimary}
+        >
+          Save schedule
+        </button>
+        {result && <span className={resultCls(result)}>{result}</span>}
+      </div>
+    </Card>
+  );
+}
+
+/* ----- title banner + logo ----- */
+
+const OVERLAY_COLORS = ['#d4af37', '#10b981', '#0ea5e9', '#8b5cf6', '#dc2626', '#ffffff'];
+
+function StreamOverlayCard({
+  s,
+  save,
+  title,
+  subtitle,
+}: {
+  s: SettingsState;
+  save: SaveFn;
+  title: string;
+  subtitle: string;
+}) {
+  const qc = useQueryClient();
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const [color, setColor] = useState(s.streamOverlayColor);
+  const [logoResult, setLogoResult] = useState<string>();
+  const logoUrl = s.streamLogoFile ? `/api/stream/logo?v=${s.streamLogoVersion}` : null;
+
+  // The colour picker fires while dragging: save once it settles.
+  useEffect(() => {
+    if (color === s.streamOverlayColor || !/^#[0-9a-f]{6}$/i.test(color)) return;
+    const t = window.setTimeout(() => save({ streamOverlayColor: color }), 400);
+    return () => window.clearTimeout(t);
+  }, [color, s.streamOverlayColor]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const uploadM = useMutation({
+    mutationFn: (file: File) => api.adminStreamLogoUpload(file),
+    onMutate: () => setLogoResult(undefined),
+    onSuccess: () => {
+      setLogoResult('✓ Logo saved');
+      qc.invalidateQueries({ queryKey: ['admin-settings'] });
+    },
+    onError: (e: Error) => setLogoResult(`✗ ${e.message}`),
+  });
+  const removeM = useMutation({
+    mutationFn: () => api.adminStreamLogoDelete(),
+    onSuccess: () => {
+      setLogoResult(undefined);
+      qc.invalidateQueries({ queryKey: ['admin-settings'] });
+    },
+  });
+
+  const overlay: StreamOverlay = {
+    title: s.streamOverlayTitle ? title : '',
+    subtitle: s.streamOverlayTitle ? subtitle : '',
+    color,
+    logo: s.streamOverlayLogo ? logoUrl : null,
+  };
+  const overlayKey = JSON.stringify(overlay);
+
+  // Draw the preview with the same code the display uses on the stream.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext('2d');
+      if (!canvas || !ctx) return;
+      const logo = overlay.logo ? await loadOverlayLogo(overlay.logo).catch(() => null) : null;
+      await loadOverlayFonts(overlay);
+      if (cancelled) return;
+      const { width: w, height: h } = canvas;
+      const bg = document.createElement('canvas');
+      bg.width = w;
+      bg.height = h;
+      const g = bg.getContext('2d');
+      if (g) {
+        const grad = g.createLinearGradient(0, 0, w, h);
+        grad.addColorStop(0, '#3b3f4a');
+        grad.addColorStop(1, '#16181d');
+        g.fillStyle = grad;
+        g.fillRect(0, 0, w, h);
+        g.fillStyle = 'rgba(255,255,255,0.18)';
+        g.font = `500 ${h / 22}px Inter, sans-serif`;
+        g.textAlign = 'center';
+        g.fillText('camera picture', w / 2, h / 2);
+      }
+      drawStreamOverlay(ctx, w, h, overlay, logo);
+      ctx.globalCompositeOperation = 'destination-over';
+      ctx.drawImage(bg, 0, 0);
+      ctx.globalCompositeOperation = 'source-over';
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [overlayKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return (
+    <Card title="Title banner and logo on the stream">
+      <div className="text-sm text-theme-text-dim">
+        Drawn onto the video itself, so they show on YouTube and Facebook alike (not on the masjid screen). Changes
+        reach a running stream within a few seconds.
+      </div>
+      <canvas
+        ref={canvasRef}
+        width={1280}
+        height={720}
+        className="w-full max-w-2xl rounded-md border border-theme-border/10"
+        aria-label="Preview of the stream overlay"
+      />
+      <div className="grid gap-4 md:grid-cols-2">
+        <Field label="Title banner (bottom left)">
+          <Toggle value={s.streamOverlayTitle} onChange={(v) => save({ streamOverlayTitle: v })} />
+        </Field>
+        <Field label="Logo (top right)">
+          <Toggle value={s.streamOverlayLogo} onChange={(v) => save({ streamOverlayLogo: v })} />
+        </Field>
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <span className="text-sm font-medium text-theme-text-dim">Banner colour</span>
+        <div className="flex flex-wrap items-center gap-2">
+          {OVERLAY_COLORS.map((c) => (
+            <button
+              key={c}
+              type="button"
+              title={c}
+              aria-label={`Banner colour ${c}`}
+              onClick={() => setColor(c)}
+              className={cn(
+                'h-8 w-8 rounded-full border-2',
+                color.toLowerCase() === c ? 'border-theme-text' : 'border-transparent',
+              )}
+              style={{ background: c }}
+            />
+          ))}
+          <input
+            type="color"
+            value={color}
+            onChange={(e) => setColor(e.target.value)}
+            className="h-8 w-12 cursor-pointer rounded border border-theme-border/10 bg-transparent"
+            aria-label="Custom banner colour"
+          />
+        </div>
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <span className="text-sm font-medium text-theme-text-dim">Logo image</span>
+        <div className="flex flex-wrap items-center gap-3">
+          {logoUrl ? (
+            <img
+              src={logoUrl}
+              alt="Current logo"
+              className="h-12 max-w-[10rem] rounded bg-theme-border/10 object-contain p-1"
+            />
+          ) : (
+            <span className="text-sm text-theme-text-dim/70">No logo yet.</span>
+          )}
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) uploadM.mutate(file);
+              e.target.value = '';
+            }}
+          />
+          <button type="button" onClick={() => fileRef.current?.click()} className={btnSecondary}>
+            {uploadM.isPending ? 'Uploading…' : logoUrl ? 'Replace logo' : 'Upload logo'}
+          </button>
+          {logoUrl && (
+            <button type="button" onClick={() => removeM.mutate()} className={btnSecondary}>
+              Remove
+            </button>
+          )}
+          {logoResult && <span className={resultCls(logoResult)}>{logoResult}</span>}
+        </div>
+        <span className="text-xs text-theme-text-dim/70">PNG with a transparent background looks best. Up to 5 MB.</span>
+      </div>
+    </Card>
+  );
+}
+
+/* ----- YouTube ----- */
+
+function YoutubeCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: StreamStatus }) {
+  const qc = useQueryClient();
+  const yt = st?.youtube;
+  const [clientId, setClientId] = useState(s.youtubeClientId);
+  const [secret, setSecret] = useState(s.youtubeClientSecret);
+  const [showSecret, setShowSecret] = useState(false);
+  const [pasted, setPasted] = useState('');
+  const [signingIn, setSigningIn] = useState(false);
+  const [result, setResult] = useState<string>();
+
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ['admin-settings'] });
+    qc.invalidateQueries({ queryKey: ['admin-stream'] });
+  };
+  const saveClientM = useMutation({
+    mutationFn: () => api.adminPutSettings({ youtubeClientId: clientId, youtubeClientSecret: secret }),
+    onMutate: () => setResult(undefined),
+    onSuccess: () => {
+      setResult('✓ Saved');
+      refresh();
+    },
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const connectM = useMutation({
+    mutationFn: () => api.adminYoutubeConnect(),
+    onMutate: () => setResult(undefined),
+    onSuccess: ({ url }) => {
+      setSigningIn(true);
+      window.open(url, '_blank', 'noopener');
+    },
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const finishM = useMutation({
+    mutationFn: () => api.adminYoutubeFinish(pasted),
+    onMutate: () => setResult(undefined),
+    onSuccess: (r) => {
+      setResult(`✓ Connected to “${r.channelTitle}”`);
+      setSigningIn(false);
+      setPasted('');
+      refresh();
+    },
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const disconnectM = useMutation({
+    mutationFn: () => api.adminYoutubeDisconnect(),
+    onSuccess: () => {
+      setResult(undefined);
+      refresh();
+    },
+  });
+
+  useEffect(() => {
+    if (yt?.connected) setSigningIn(false);
+  }, [yt?.connected]);
+
+  const clientDirty = clientId !== s.youtubeClientId || secret !== s.youtubeClientSecret;
+  const clientSaved = !!s.youtubeClientId && !!s.youtubeClientSecret;
+
+  return (
+    <Card title="YouTube">
+      <Field label="Stream to YouTube">
+        <Toggle value={s.streamYoutubeEnabled} onChange={(v) => save({ streamYoutubeEnabled: v })} />
+      </Field>
+
+      <div className="flex flex-col gap-3 rounded-md border border-theme-border/10 p-3">
+        <span className="text-sm font-medium text-theme-text/90">YouTube account</span>
+        {yt?.connected ? (
+          <>
+            <div className="flex flex-wrap items-center gap-3 text-sm">
+              <span className="text-emerald-400">● Connected to “{yt.channelTitle}”</span>
+              <button type="button" onClick={() => disconnectM.mutate()} className={btnSecondary}>
+                Disconnect
+              </button>
+            </div>
+            <Field
+              label="Who can watch"
+              hint="Each stream becomes its own YouTube video with the stream title. Applies from the next stream."
+            >
+              <select
+                className={inputCls}
+                value={s.streamYoutubePrivacy}
+                onChange={(e) => save({ streamYoutubePrivacy: e.target.value })}
+              >
+                <option value="public">Public — anyone can find and watch it</option>
+                <option value="unlisted">Unlisted — only people with the link</option>
+                <option value="private">Private — only you (for testing)</option>
+              </select>
+            </Field>
+          </>
+        ) : (
+          <>
+            {yt?.problem && <div className="text-sm text-red-400">{yt.problem}</div>}
+            <div className="text-sm text-theme-text-dim">
+              Connect the masjid's YouTube account to choose public, unlisted or private here and give every stream
+              its own title. Without it, YouTube uses the stream key below and the settings in YouTube Studio.
+            </div>
+            <details className="text-sm text-theme-text-dim">
+              <summary className="cursor-pointer font-medium text-theme-text/90">
+                One-time setup in Google Cloud (about 10 minutes)
+              </summary>
+              <ol className="mt-2 list-decimal space-y-1.5 pl-5">
+                <li>
+                  Open console.cloud.google.com with the Google account that manages the channel and create a project
+                  (any name, e.g. “Masjid stream”).
+                </li>
+                <li>APIs &amp; Services → Library → “YouTube Data API v3” → Enable.</li>
+                <li>
+                  OAuth consent screen (Google Auth Platform): choose <b>External</b>, give it a name and your email.
+                  Then under Audience press <b>Publish app</b> so it's “In production” — otherwise Google signs you out
+                  every 7 days. No review is needed for your own use.
+                </li>
+                <li>
+                  Clients → Create client → Application type <b>Desktop app</b> → Create. Copy the Client ID and Client
+                  secret into the boxes below and Save.
+                </li>
+                <li>
+                  Press Connect, sign in, and pick the masjid's channel. Google will say it hasn't verified the app:
+                  choose Advanced → Go to (your app name), and allow access.
+                </li>
+                <li>The channel must be allowed to live stream (youtube.com/features; takes up to 24 hours the first time).</li>
+              </ol>
+            </details>
+            <div className="grid gap-3 md:grid-cols-2">
+              <Field label="OAuth client ID">
+                <input
+                  className={cn(inputCls, 'font-mono text-xs')}
+                  value={clientId}
+                  autoComplete="off"
+                  onChange={(e) => setClientId(e.target.value)}
+                />
+              </Field>
+              <div className="flex flex-col gap-1.5">
+                <span className="text-sm font-medium text-theme-text-dim">OAuth client secret</span>
+                <div className="flex gap-2">
+                  <input
+                    className={cn(inputCls, 'flex-1 font-mono text-xs')}
+                    type={showSecret ? 'text' : 'password'}
+                    value={secret}
+                    autoComplete="off"
+                    onChange={(e) => setSecret(e.target.value)}
+                    aria-label="OAuth client secret"
+                  />
+                  <button type="button" onClick={() => setShowSecret((v) => !v)} className={btnSecondary}>
+                    {showSecret ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => saveClientM.mutate()}
+                disabled={!clientDirty || saveClientM.isPending}
+                className={btnSecondary}
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => connectM.mutate()}
+                disabled={!clientSaved || clientDirty || connectM.isPending}
+                className={btnPrimary}
+              >
+                {yt?.problem ? 'Connect again' : 'Connect YouTube account'}
+              </button>
+            </div>
+            {signingIn && (
+              <div className="flex flex-col gap-2 rounded-md bg-theme-bg/60 p-3 text-sm text-theme-text-dim">
+                <span>
+                  Finish signing in on the Google tab. On the display PC that tab ends with “YouTube connected” and this
+                  page updates by itself. On another computer, the last page won't load (“This site can't be reached”) —
+                  that's expected: copy its whole address from the address bar and paste it here.
+                </span>
+                <div className="flex gap-2">
+                  <input
+                    className={cn(inputCls, 'flex-1 font-mono text-xs')}
+                    value={pasted}
+                    placeholder="http://127.0.0.1:4000/api/youtube/callback?state=…&code=…"
+                    onChange={(e) => setPasted(e.target.value)}
+                    aria-label="Address of the page that didn't load"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => finishM.mutate()}
+                    disabled={!pasted.trim() || finishM.isPending}
+                    className={btnPrimary}
+                  >
+                    Finish
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+        {result && <span className={resultCls(result)}>{result}</span>}
+      </div>
+
+      <details className="flex flex-col gap-3" open={!yt?.connected && !!s.streamYoutubeKey}>
+        <summary className="cursor-pointer text-sm font-medium text-theme-text/90">
+          {yt?.connected ? 'Stream key (only used if creating the broadcast fails)' : 'Or use a stream key instead'}
+        </summary>
+        <div className="mt-3 flex flex-col gap-3">
+          <div className="text-xs text-theme-text-dim/70">
+            YouTube Studio → Create → Go live → Stream. Copy the Stream URL and Stream key. The default key stays the
+            same every time; title and privacy then come from YouTube Studio.
+          </div>
+          <StreamKeyFields s={s} urlKey="streamYoutubeUrl" keyKey="streamYoutubeKey" />
+        </div>
+      </details>
+    </Card>
+  );
+}
+
+function StreamKeyFields({
+  s,
+  urlKey,
+  keyKey,
+}: {
+  s: SettingsState;
+  urlKey: 'streamYoutubeUrl' | 'streamFacebookUrl';
+  keyKey: 'streamYoutubeKey' | 'streamFacebookKey';
+}) {
+  const qc = useQueryClient();
+  const [url, setUrl] = useState(s[urlKey]);
+  const [key, setKey] = useState(s[keyKey]);
+  const [showKey, setShowKey] = useState(false);
+  const [result, setResult] = useState<string>();
+  const saveM = useMutation({
+    mutationFn: (patch: Record<string, unknown>) => api.adminPutSettings(patch),
+    onMutate: () => setResult(undefined),
+    onSuccess: () => {
+      setResult('✓ Saved');
+      qc.invalidateQueries({ queryKey: ['admin-settings'] });
+    },
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const dirty = url !== s[urlKey] || key !== s[keyKey];
+
+  return (
+    <>
+      <Field label="Server URL">
+        <input className={inputCls} value={url} onChange={(e) => setUrl(e.target.value)} />
+      </Field>
+      <div className="flex flex-col gap-1.5">
+        <span className="text-sm font-medium text-theme-text-dim">Stream key</span>
+        <div className="flex gap-2">
+          <input
+            className={cn(inputCls, 'flex-1 font-mono')}
+            type={showKey ? 'text' : 'password'}
+            value={key}
+            autoComplete="off"
+            onChange={(e) => setKey(e.target.value)}
+            aria-label="Stream key"
+          />
+          <button type="button" onClick={() => setShowKey((v) => !v)} className={btnSecondary}>
+            {showKey ? 'Hide' : 'Show'}
+          </button>
+        </div>
+        <span className="text-xs text-theme-text-dim/70">
+          Kept on the display PC only. Anyone with this key can stream to your channel.
+        </span>
+      </div>
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => saveM.mutate({ [urlKey]: url, [keyKey]: key })}
+          disabled={!dirty || saveM.isPending}
+          className={btnPrimary}
+        >
+          Save
+        </button>
+        {result && <span className={resultCls(result)}>{result}</span>}
+        <span className="text-xs text-theme-text-dim/70">Changes apply the next time the stream starts.</span>
+      </div>
+    </>
   );
 }
 

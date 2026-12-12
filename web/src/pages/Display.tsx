@@ -7,6 +7,7 @@ import { resolveAdhkar, resolveAdhkarTitle } from '@/lib/adhkar';
 import { duaPreviewSlides } from '@/lib/duaPreview';
 import { useNow } from '@/hooks/useNow';
 import { useSoundMeter } from '@/hooks/useSoundMeter';
+import { useStreamSender } from '@/hooks/useStreamSender';
 import { fmtTimeShort, parseTodayHm } from '@/lib/time';
 import {
   findCurrentPrayer,
@@ -49,6 +50,9 @@ export default function Display() {
     !!settingsQ.data?.smartSwitchEnabled,
     settingsQ.data?.smartSwitchThresholdDb ?? -50,
   );
+  // Sends the camera + mic to the server while the stream is on. Not from
+  // preview tabs (/?test=…), which would fight the real display for it.
+  useStreamSender(!!settingsQ.data && !searchParams.get('test'), settingsQ.data?.liveCameraLabel ?? '');
 
   const rows = useMemo(
     () => rowsFromPayload(prayerQ.data ?? undefined),

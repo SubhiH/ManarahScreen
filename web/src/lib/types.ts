@@ -114,3 +114,60 @@ export type TodayPrayerPayload = {
   } & Record<string, unknown>;
   updatedAt: number;
 };
+
+/**
+ * When the stream goes out by itself: weekly on `day`, or once on `date`.
+ * Keep in sync with server/db.ts.
+ */
+export type StreamSlot = {
+  day?: number;
+  /** 'yyyy-MM-dd', masjid time. */
+  date?: string;
+  start: string;
+  end: string;
+  /** '' = keep the current title. */
+  title: string;
+  subtitle: string;
+};
+
+export type StreamDestinationStatus = {
+  id: 'youtube' | 'facebook';
+  label: string;
+  state: 'preparing' | 'idle' | 'connecting' | 'live' | 'retrying' | 'error';
+  message?: string;
+  liveSince?: number;
+  watchUrl?: string;
+};
+
+/** Keep in sync with StreamOverview in server/stream-control.ts. */
+export type StreamStatus = {
+  on: boolean;
+  receiving: boolean;
+  lastChunkAgo: number | null;
+  sourceError?: string;
+  silentAudio: boolean;
+  encoder: { running: boolean; fps?: number; speed?: string; error?: string };
+  destinations: StreamDestinationStatus[];
+  ffmpeg: string;
+  title: string;
+  subtitle: string;
+  displayOpen: boolean;
+  otherDisplay?: string;
+  youtube: { connected: boolean; channelTitle?: string; connectedAt?: number; problem?: string; note?: string };
+  schedule: {
+    current?: { title: string; end: number };
+    next?: { title: string; start: number };
+    note?: string;
+  };
+};
+
+/** What the display draws over the streamed video (from /api/stream/state). */
+export type StreamOverlay = {
+  /** '' = no title banner. */
+  title: string;
+  subtitle: string;
+  /** Banner accent, '#rrggbb'. */
+  color: string;
+  /** URL of the logo for the top-right corner, or null for none. */
+  logo: string | null;
+};

@@ -21,6 +21,7 @@
     "cookie-parser": "^1.4.7",
     "dotenv": "^16.6.1",
     "express": "^4.21.1",
+    "ffmpeg-static": "^5.2.0",
     "framer-motion": "^11.11.7",
     "hijri-converter": "^1.1.1",
     "lucide-react": "^0.451.0",

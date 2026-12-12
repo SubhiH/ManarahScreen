@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import path from 'node:path';
 import fs from 'node:fs';
 
-const DATA_DIR = path.resolve(__dirname, '../data');
+export const DATA_DIR = path.resolve(__dirname, '../data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 export const db = new Database(path.join(DATA_DIR, 'app.db'));
@@ -60,6 +60,19 @@ export type LiveSlot = {
   end: string;   // 'HH:mm', masjid time, after start (no overnight slots)
 };
 
+/**
+ * One window when the stream goes out by itself: every week on `day`, or once
+ * on `date` (exactly one of the two is set).
+ */
+export type StreamSlot = {
+  day?: number;     // ISO weekday for a weekly slot
+  date?: string;    // 'yyyy-MM-dd' (masjid time) for a one-off slot
+  start: string;    // 'HH:mm'
+  end: string;      // 'HH:mm', after start
+  title: string;    // stream title for this slot; '' = keep the current one
+  subtitle: string; // second line of the on-screen title (e.g. the speaker)
+};
+
 export type SettingsShape = {
   masjidalEmail: string;
   masjidalPassword: string;
@@ -104,6 +117,27 @@ export type SettingsShape = {
   smartSwitchSoundSeconds: number;  // this long of sound -> live (default 120)
   smartSwitchSilenceSeconds: number; // this long of silence -> slides (default 300)
   smartSwitchThresholdDb: number;   // level (dBFS) that counts as sound (default -50)
+  // Streaming to YouTube / a Facebook Page from the display PC (server/stream.ts).
+  streamOn: boolean;                // Go Live pressed and not stopped; survives a restart
+  streamQuality: '720p' | '1080p';
+  streamYoutubeEnabled: boolean;
+  streamYoutubeUrl: string;
+  streamYoutubeKey: string;         // secret: never sent to the display
+  streamFacebookEnabled: boolean;
+  streamFacebookUrl: string;
+  streamFacebookKey: string;        // secret: never sent to the display
+  streamTitle: string;              // current stream title: YouTube title + on-screen banner
+  streamSubtitle: string;           // second banner line, e.g. the speaker ('' = none)
+  streamScheduleEnabled: boolean;   // start/stop the stream at the streamSchedule edges
+  streamSchedule: StreamSlot[];
+  streamOverlayTitle: boolean;      // burn the title banner into the stream (bottom left)
+  streamOverlayLogo: boolean;       // burn the logo into the stream (top right)
+  streamOverlayColor: string;       // banner accent, '#rrggbb'
+  streamLogoFile: string;           // file name in data/ ('' = no logo)
+  streamLogoVersion: number;        // bumped on every upload, busts the display's cache
+  streamYoutubePrivacy: 'public' | 'unlisted' | 'private'; // when the YouTube account is connected
+  youtubeClientId: string;          // Google Cloud OAuth client (Desktop app)
+  youtubeClientSecret: string;      // secret: never sent to the display
 };
 
 export const DEFAULT_SETTINGS: SettingsShape = {
@@ -152,6 +186,26 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   smartSwitchSoundSeconds: 120,
   smartSwitchSilenceSeconds: 300,
   smartSwitchThresholdDb: -50,
+  streamOn: false,
+  streamQuality: '720p',
+  streamYoutubeEnabled: true,
+  streamYoutubeUrl: 'rtmps://a.rtmps.youtube.com/live2',
+  streamYoutubeKey: '',
+  streamFacebookEnabled: true,
+  streamFacebookUrl: 'rtmps://live-api-s.facebook.com:443/rtmp/',
+  streamFacebookKey: '',
+  streamTitle: 'Live from the masjid',
+  streamSubtitle: '',
+  streamScheduleEnabled: true,
+  streamSchedule: [],
+  streamOverlayTitle: true,
+  streamOverlayLogo: true,
+  streamOverlayColor: '#d4af37',
+  streamLogoFile: '',
+  streamLogoVersion: 0,
+  streamYoutubePrivacy: 'unlisted',
+  youtubeClientId: '',
+  youtubeClientSecret: '',
 };
 
 const getStmt = db.prepare('SELECT value FROM settings WHERE key = ?');
