@@ -2378,8 +2378,28 @@ function SyncTab({ s, save }: { s: SettingsState; save: SaveFn }) {
 
   return (
     <>
-      <Card title="Daily sync">
-        <Field label="Time of day (HH:MM, 24h)" hint="Runs once per day in server time.">
+      <Card title="Sync">
+        <Field
+          label="Check for new flyers"
+          hint="Downloads only flyers that are new or changed, so frequent checks are light. The display picks them up within a minute."
+        >
+          <select
+            className={inputCls}
+            value={s.slideSyncMinutes}
+            onChange={(e) => save({ slideSyncMinutes: Number(e.target.value) })}
+          >
+            {[1, 5, 10, 15, 30, 60].map((m) => (
+              <option key={m} value={m}>
+                Every {m === 60 ? 'hour' : m === 1 ? 'minute' : `${m} minutes`}
+              </option>
+            ))}
+            <option value={0}>Only with the daily sync</option>
+          </select>
+        </Field>
+        <Field
+          label="Daily full sync (HH:MM, 24h)"
+          hint="Prayer times, flyers and the dua, once per day in server time."
+        >
           <input
             className={inputCls}
             value={s.dailySyncTime}
@@ -2396,9 +2416,28 @@ function SyncTab({ s, save }: { s: SettingsState; save: SaveFn }) {
           </button>
           {lastMsg && <span className="text-sm text-theme-text-dim">{lastMsg}</span>}
         </div>
+        {(lastQ.data?.last || lastQ.data?.slides) && (
+          <div className="rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm text-theme-text-dim">
+            {lastQ.data.slides && (
+              <div>
+                Flyers last checked: {new Date(lastQ.data.slides.at).toLocaleString()} ·{' '}
+                {lastQ.data.slides.error ? (
+                  <span className="text-red-400">{lastQ.data.slides.error}</span>
+                ) : (
+                  <>
+                    {lastQ.data.slides.count ?? 0} flyers
+                    {lastQ.data.slides.errors.length > 0 && (
+                      <span className="text-amber-400"> · {lastQ.data.slides.errors.length} failed to download</span>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {lastQ.data?.last && (
           <div className="rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm text-theme-text-dim">
-            <div>Last run: {new Date(lastQ.data.last.at).toLocaleString()}</div>
+            <div>Last full sync: {new Date(lastQ.data.last.at).toLocaleString()}</div>
             <div>Prayer times: {lastQ.data.last.prayerTimes}</div>
             <div>Slides: {lastQ.data.last.slides}</div>
             <div>Dua: {lastQ.data.last.dua}</div>

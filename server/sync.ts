@@ -19,6 +19,38 @@ export function getLastSync(): SyncResult | null {
   return lastResult;
 }
 
+/** The last flyer check, whether from the frequent check or a full sync. */
+export type SlideSyncResult = { at: number; ok: boolean; count?: number; error?: string; errors: string[] };
+let lastSlideSync: SlideSyncResult | null = null;
+
+export function getLastSlideSync(): SlideSyncResult | null {
+  return lastSlideSync;
+}
+
+/**
+ * Fetches the flyer list and downloads new or changed flyers. A check that's
+ * already running (big videos can take a while) is shared, never doubled.
+ */
+let slidesRunning: Promise<Awaited<ReturnType<typeof refreshConfiguredSlides>>> | null = null;
+function refreshSlidesOnce() {
+  if (!slidesRunning) {
+    const at = Date.now();
+    slidesRunning = refreshConfiguredSlides()
+      .then((r) => {
+        lastSlideSync = { at, ok: r.errors.length === 0, count: r.count, errors: r.errors };
+        return r;
+      })
+      .catch((e: unknown) => {
+        lastSlideSync = { at, ok: false, error: e instanceof Error ? e.message : String(e), errors: [] };
+        throw e;
+      })
+      .finally(() => {
+        slidesRunning = null;
+      });
+  }
+  return slidesRunning;
+}
+
 export async function runSync(): Promise<SyncResult> {
   const at = Date.now();
   const settings = getSettings();
@@ -42,7 +74,7 @@ export async function runSync(): Promise<SyncResult> {
   }
 
   try {
-    const r = await refreshConfiguredSlides();
+    const r = await refreshSlidesOnce();
     slideCount = r.count;
     slideErrors = r.errors;
   } catch (e) {
@@ -82,8 +114,35 @@ export async function runSync(): Promise<SyncResult> {
 }
 
 let job: ScheduledTask | null = null;
+let slideTimer: NodeJS.Timeout | null = null;
+let slideTimerMinutes = -1;
+
+/** Whether a flyer source is set up enough to check (no point logging the same error every few minutes). */
+function slideSourceReady(): boolean {
+  const s = getSettings();
+  if (s.slidesSource === 'masjidal') return !!s.masjidalEmail && !!s.masjidId;
+  if (s.slidesSource === 'custom-api') return !!s.customSlidesApiUrl;
+  return false;
+}
+
+/** Checks for new or changed flyers every `slideSyncMinutes`, between the daily full syncs. */
+function scheduleSlideSync() {
+  const minutes = getSettings().slideSyncMinutes;
+  if (minutes === slideTimerMinutes) return; // unchanged: keep the timer's rhythm
+  slideTimerMinutes = minutes;
+  if (slideTimer) clearInterval(slideTimer);
+  slideTimer = null;
+  if (minutes > 0) {
+    slideTimer = setInterval(() => {
+      if (!slideSourceReady()) return;
+      refreshSlidesOnce().catch((e) => console.error('[sync] flyer check failed', e instanceof Error ? e.message : e));
+    }, minutes * 60_000);
+    console.log(`[sync] checking for new flyers every ${minutes} min`);
+  }
+}
 
 export function scheduleDailySync() {
+  scheduleSlideSync();
   if (job) {
     job.stop();
     job = null;

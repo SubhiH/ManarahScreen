@@ -37,6 +37,8 @@ export type PublicSettings = {
   sunriseCounterLabel: string;
   sunriseCounterPosition: 'slide-area' | 'top-banner' | 'sidebar-inline';
   dailySyncTime: string;
+  /** Check for new or changed flyers this often (minutes); 0 = only the daily sync. */
+  slideSyncMinutes: number;
   locale: string;
   clockSeconds: boolean;
   fontScalePrayer: number;

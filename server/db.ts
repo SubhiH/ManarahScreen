@@ -100,6 +100,7 @@ export type SettingsShape = {
   sunriseCounterLabel: string;      // default "Time for Duha"
   sunriseCounterPosition: 'slide-area' | 'top-banner' | 'sidebar-inline';
   dailySyncTime: string;            // 'HH:MM', default '03:00'
+  slideSyncMinutes: number;         // check for new or changed flyers this often; 0 = only the daily sync
   adminPinHash: string;             // scrypt hash; empty = unconfigured
   locale: string;                   // 'en' default; for hijri display
   clockSeconds: boolean;            // show seconds
@@ -167,6 +168,7 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   sunriseCounterLabel: 'Time for Duha',
   sunriseCounterPosition: 'slide-area',
   dailySyncTime: '03:00',
+  slideSyncMinutes: 5,
   adminPinHash: '',
   locale: 'en',
   clockSeconds: true,

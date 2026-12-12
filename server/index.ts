@@ -33,7 +33,7 @@ import {
   reorderSlides,
   updateSlide,
 } from './slides';
-import { getLastSync, runSync, scheduleDailySync } from './sync';
+import { getLastSlideSync, getLastSync, runSync, scheduleDailySync } from './sync';
 import {
   rebaselineLiveSchedule,
   sanitizeLiveSchedule,
@@ -393,6 +393,14 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     res.status(400).json({ error: 'duaSlideEnabled must be a boolean' });
     return;
   }
+  if (body.slideSyncMinutes !== undefined) {
+    const minutes = Number(body.slideSyncMinutes);
+    if (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440) {
+      res.status(400).json({ error: 'slideSyncMinutes must be a whole number from 0 to 1440' });
+      return;
+    }
+    body.slideSyncMinutes = minutes;
+  }
   if (body.iqamahCountdownSeconds !== undefined) {
     const seconds = Number(body.iqamahCountdownSeconds);
     if (!Number.isFinite(seconds) || seconds < 0 || seconds > 300) {
@@ -564,7 +572,7 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
   if (body.liveMode !== undefined) body.liveModeSource = 'manual';
   else delete (body as Record<string, unknown>).liveModeSource;
   const next = saveSettings(body);
-  scheduleDailySync(); // cron may need to be re-registered if dailySyncTime changed
+  scheduleDailySync(); // re-registers the timers if dailySyncTime or slideSyncMinutes changed
   if (
     body.liveSchedule !== undefined ||
     body.liveScheduleEnabled !== undefined ||
@@ -786,7 +794,7 @@ app.post('/api/admin/sync', requireAdmin, async (_req, res) => {
 });
 
 app.get('/api/admin/sync', requireAdmin, (_req, res) => {
-  res.json({ last: getLastSync() });
+  res.json({ last: getLastSync(), slides: getLastSlideSync() });
 });
 
 app.get('/api/admin/slides', requireAdmin, (_req, res) => {

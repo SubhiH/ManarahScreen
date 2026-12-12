@@ -110,6 +110,8 @@ export const api = {
         slides: string;
         dua: string;
       } | null;
+      /** The last flyer check (frequent check or full sync). */
+      slides: { at: number; ok: boolean; count?: number; error?: string; errors: string[] } | null;
     }>('/api/admin/sync'),
   adminSmartSwitch: () =>
     j<{

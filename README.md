@@ -14,7 +14,7 @@ ManarahScreen is a kiosk web app for masjid monitors. It shows today's prayer ti
 - Every overlay can be previewed from `/admin` without waiting for the real time window: `/?test=countdown|iqamah|sunrise|dim|adhkar|dua`.
 - Independently select Masjidal for prayer times and Masjidal, a custom public API, or neither for remote slides.
 - Optional text-based Dua slide from UmmahAPI with Arabic, transliteration, translation, source, and a configurable multi-day cache. Text is measured and scaled to fill the screen, so short and long duas are both as large as they can be.
-- Daily and on-demand sync. Remote slides are cached locally for offline use.
+- Flyers are checked for changes every 5 minutes (adjustable under Sync); only new or changed ones are downloaded. Prayer times sync daily, and anything can sync on demand. Remote slides are cached locally for offline use.
 - Drop image/video files into `slides/` — they appear automatically.
 - PIN-protected `/admin` settings page.
 - Live streaming to YouTube and/or a Facebook Page from the display PC itself — no Restream/StreamYard and no cloud server — with a title banner, logo and stream schedule. See [Live streaming](#live-streaming).

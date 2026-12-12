@@ -105,10 +105,13 @@ type CachedMasjidal = {
 export async function refreshMasjidalSlides(): Promise<{ count: number; errors: string[] }> {
   const errors: string[] = [];
   const remote = await fetchSlides();
+  const previous = new Map((cacheRead<CachedMasjidal[]>(CACHE_KEY)?.value ?? []).map((row) => [row.id, row]));
   const cached: CachedMasjidal[] = [];
   for (const s of remote) {
     try {
-      const localFile = await downloadCachedAsset(s.id, s.imageUrl);
+      // A flyer replaced in Masjidal keeps its id but gets a new file: download it again.
+      const replaced = previous.get(s.id)?.originalUrl !== undefined && previous.get(s.id)?.originalUrl !== s.imageUrl;
+      const localFile = await downloadCachedAsset(s.id, s.imageUrl, replaced);
       cached.push({
         id: s.id,
         name: s.name,
@@ -135,7 +138,7 @@ function masjidalAsSlides(): UnifiedSlide[] {
       id: row.id,
       source: 'masjidal',
       name: row.name,
-      url: `/slides-files/cache/${encodeURIComponent(row.localFile)}`,
+      url: cachedFileUrl(row.localFile),
       originalUrl: row.originalUrl,
       enabled: st ? !!st.enabled : true,
       sortOrder: st ? st.sort_order : row.defaultSortOrder,
@@ -159,6 +162,20 @@ type CachedPublicApi = {
   defaultSortOrder: number;
   upstreamUpdatedAt?: string;
 };
+
+/**
+ * URL of a downloaded flyer, with the file's version, so a display that
+ * already shows it loads it again when it's replaced under the same name.
+ */
+function cachedFileUrl(localFile: string): string {
+  let version = 0;
+  try {
+    version = Math.round(fs.statSync(path.join(CACHE_DIR, localFile)).mtimeMs);
+  } catch {
+    /* not downloaded (yet) */
+  }
+  return `/slides-files/cache/${encodeURIComponent(localFile)}${version ? `?v=${version}` : ''}`;
+}
 
 function cachedFileExists(localFile: string): boolean {
   const full = path.join(CACHE_DIR, localFile);
@@ -219,7 +236,7 @@ function publicApiAsSlides(): UnifiedSlide[] {
       id: row.id,
       source: 'custom-api',
       name: row.name,
-      url: `/slides-files/cache/${encodeURIComponent(row.localFile)}`,
+      url: cachedFileUrl(row.localFile),
       originalUrl: row.originalUrl,
       enabled: state ? !!state.enabled : true,
       sortOrder: state ? state.sort_order : row.defaultSortOrder,
