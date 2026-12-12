@@ -128,6 +128,15 @@ export const api = {
       liveModeSource: 'manual' | 'schedule' | 'smart';
     }>('/api/admin/smart-switch'),
   adminStream: () => j<StreamStatus>('/api/admin/stream'),
+  /** Asking keeps the display PC sending preview pictures for a few seconds. */
+  adminStreamPreview: () =>
+    j<{
+      at?: number;
+      age?: number;
+      problem?: string;
+      micProblem?: string;
+      sound?: { level: number; quietFor: number };
+    }>('/api/admin/stream/preview'),
   adminStreamStart: () => j<StreamStatus>('/api/admin/stream/start', { method: 'POST' }),
   adminStreamStop: () => j<StreamStatus>('/api/admin/stream/stop', { method: 'POST' }),
   adminStreamTitle: (title: string, subtitle: string) =>

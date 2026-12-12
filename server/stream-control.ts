@@ -58,6 +58,8 @@ export type StreamOverview = StreamStatus & {
   displayOpen: boolean;
   otherDisplay?: string;
   youtube: ReturnType<typeof youtubeStatus> & { note?: string; health?: HealthReport };
+  /** Whether FFmpeg (the streaming engine) runs on this PC; null while first checked. */
+  engine: ReturnType<Streamer['ffmpegStatus']>;
   schedule: ReturnType<typeof streamScheduleInfo> & { note?: string };
 };
 
@@ -197,6 +199,7 @@ export function streamOverview(): StreamOverview {
     displayOpen: now - localDisplaySeen < DISPLAY_SEEN_MS,
     otherDisplay: remoteDisplay && now - remoteDisplay.at < DISPLAY_SEEN_MS ? remoteDisplay.ip : undefined,
     youtube: { ...youtubeStatus(), note: youtubeNote, health: health ?? undefined },
+    engine: streamer.ffmpegStatus(),
     schedule: { ...streamScheduleInfo(s, DateTime.now().setZone(s.timezone)), note: scheduleNote },
   };
 }

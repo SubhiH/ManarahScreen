@@ -844,6 +844,7 @@ function GoLiveCard({ s, st }: { s: SettingsState; st?: StreamStatus }) {
       )}
 
       {st && (on ? <LiveChecks st={st} /> : <ReadyChecks s={s} st={st} />)}
+      <StreamPreview st={st} />
     </Card>
   );
 }
@@ -892,9 +893,20 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
         <StatusRow tone="bad" label="Facebook" text="No stream key yet: add it under Facebook Page below." />
       )}
       <StatusRow
+        tone={!st.engine ? 'wait' : st.engine.ok ? 'ok' : 'bad'}
+        label="FFmpeg"
+        text={
+          !st.engine
+            ? 'Checking…'
+            : st.engine.ok
+              ? `Ready${st.engine.version ? ` (version ${st.engine.version})` : ''}. It turns the video into the stream.`
+              : st.engine.error ?? "FFmpeg can't run on the display PC."
+        }
+      />
+      <StatusRow
         tone="off"
         label="Camera & sound"
-        text="Checked once the stream starts: this box then shows the video and the mic's level."
+        text="Press Show preview below to check the camera, the sound, and where the title and logo sit."
       />
     </div>
   );
@@ -904,9 +916,12 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
 function LiveChecks({ st }: { st: StreamStatus }) {
   return (
     <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
-      <StatusRow tone={st.receiving ? 'ok' : 'wait'} label="Video" text={sourceText(st)} />
+      {!st.receiving && st.encoder.error ? (
+        <StatusRow tone="bad" label="Video" text={st.encoder.error} />
+      ) : (
+        <StatusRow tone={st.receiving ? 'ok' : 'wait'} label="Video" text={sourceText(st)} />
+      )}
       {st.receiving && st.sourceError && <span className="text-xs text-amber-400">{st.sourceError}</span>}
-      {st.encoder.error && !st.receiving && <span className="text-xs text-red-400">{st.encoder.error}</span>}
       {st.receiving && <SoundCheck st={st} />}
       {st.destinations.map((d) => {
         const c = destinationCheck(d, d.id === 'youtube' ? st.youtube.health : undefined);
@@ -914,6 +929,96 @@ function LiveChecks({ st }: { st: StreamStatus }) {
       })}
       {st.youtube.note && <span className="text-xs text-amber-400">{st.youtube.note}</span>}
     </div>
+  );
+}
+
+/**
+ * What the stream looks like (camera, title banner, logo) and how loud the
+ * mic is, from the display PC — before going live and while live.
+ */
+function StreamPreview({ st }: { st?: StreamStatus }) {
+  const [show, setShow] = useState(false);
+  const previewQ = useQuery({
+    queryKey: ['admin-stream-preview'],
+    queryFn: () => api.adminStreamPreview(),
+    refetchInterval: 1_000,
+    enabled: show,
+  });
+  const p = previewQ.data;
+  const live = !!st?.on;
+  const sound = live ? st?.sound : p?.sound;
+  const waiting = !p?.at;
+  const stale = p?.age !== undefined && p.age > 5;
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div>
+        <button type="button" onClick={() => setShow((v) => !v)} className={btnSecondary}>
+          {show ? 'Hide preview' : 'Show preview'}
+        </button>
+      </div>
+      {show && (
+        <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
+          <span className="font-medium text-theme-text-dim">
+            {live ? 'What viewers see' : 'Preview — exactly what will go out when you go live'}
+          </span>
+          <div className="relative aspect-video w-full max-w-2xl overflow-hidden rounded-md bg-black">
+            {p?.at && (
+              <img
+                src={`/api/admin/stream/preview.jpg?at=${p.at}`}
+                alt="Stream preview"
+                className="absolute inset-0 h-full w-full object-contain"
+              />
+            )}
+            {(waiting || stale) && (
+              <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-theme-text-dim">
+                {p?.problem ??
+                  (stale
+                    ? `No new picture for ${fmtDuration(p?.age ?? 0)} — is the display page still open on the display PC?`
+                    : st && !st.displayOpen
+                      ? 'The display page isn\'t open on the display PC. Open http://localhost:4000/ there.'
+                      : 'Opening the camera on the display PC (a few seconds)…')}
+              </div>
+            )}
+          </div>
+          {p?.problem && !waiting && <span className="text-xs text-red-400">{p.problem}</span>}
+          {!live && p?.micProblem ? (
+            <StatusRow tone="bad" label="Sound" text={p.micProblem} />
+          ) : sound ? (
+            <StatusRow
+              tone={sound.quietFor >= QUIET_WARN_SECONDS ? 'wait' : 'ok'}
+              label="Sound"
+              text={
+                sound.quietFor >= 3
+                  ? `Quiet for ${fmtDuration(sound.quietFor)} — speak into the mic to check it.`
+                  : 'Coming in'
+              }
+            >
+              <LevelBar level={sound.level} quiet={sound.quietFor >= QUIET_WARN_SECONDS} />
+            </StatusRow>
+          ) : (
+            !waiting && <StatusRow tone="wait" label="Sound" text="Measuring…" />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LevelBar({ level, quiet }: { level: number; quiet: boolean }) {
+  return (
+    <span className="mt-1 flex items-center gap-2">
+      <span className="relative h-1.5 w-40 overflow-hidden rounded-full bg-theme-border/10">
+        <span
+          className={cn(
+            'absolute inset-y-0 left-0 rounded-full transition-[width] duration-300',
+            quiet ? 'bg-theme-text-dim/40' : 'bg-emerald-400',
+          )}
+          style={{ width: `${Math.max(0, Math.min(100, ((level - METER_FLOOR_DB) / -METER_FLOOR_DB) * 100))}%` }}
+        />
+      </span>
+      <span className="tabular-nums text-xs text-theme-text-dim">{level} dB</span>
+    </span>
   );
 }
 
@@ -939,18 +1044,7 @@ function SoundCheck({ st }: { st: StreamStatus }) {
             : 'Coming in'
       }
     >
-      <span className="mt-1 flex items-center gap-2">
-        <span className="relative h-1.5 w-40 overflow-hidden rounded-full bg-theme-border/10">
-          <span
-            className={cn(
-              'absolute inset-y-0 left-0 rounded-full transition-[width] duration-300',
-              quiet ? 'bg-theme-text-dim/40' : 'bg-emerald-400',
-            )}
-            style={{ width: `${Math.max(0, Math.min(100, ((snd.level - METER_FLOOR_DB) / -METER_FLOOR_DB) * 100))}%` }}
-          />
-        </span>
-        <span className="tabular-nums text-xs text-theme-text-dim">{snd.level} dB</span>
-      </span>
+      <LevelBar level={snd.level} quiet={quiet} />
     </StatusRow>
   );
 }

@@ -53,6 +53,14 @@ import {
   tickStreamSchedule,
 } from './stream-control';
 import { sanitizeStreamSchedule, STREAM_SUBTITLE_MAX, STREAM_TITLE_MAX } from './stream-schedule';
+import {
+  acceptPreview,
+  claimPreview,
+  previewImage,
+  previewProblem,
+  previewStatus,
+  wantPreview,
+} from './stream-preview';
 import { youtubeAuthUrl, youtubeDisconnect, youtubeFinishAuth } from './youtube';
 
 const app = express();
@@ -162,8 +170,41 @@ app.get('/api/stream/state', (req, res) => {
   const on = streamer.isOn();
   // A preview tab or a second display tab on the PC waits while another one sends.
   const isSource = on && local && streamer.claimSource(client);
-  res.json({ on, isSource, overlay: on ? streamOverlay(getSettings()) : null });
+  // Admin is looking at the preview: this display (the one on the PC) sends pictures.
+  const preview = local && claimPreview(client);
+  res.json({ on, isSource, preview, overlay: on || preview ? streamOverlay(getSettings()) : null });
 });
+
+app.post(
+  '/api/stream/preview',
+  express.raw({ type: ['image/jpeg', 'application/octet-stream'], limit: '3mb' }),
+  (req, res) => {
+    if (!fromThisPc(req)) {
+      res.status(403).json({ error: 'only the display on this PC can send a preview' });
+      return;
+    }
+    const problem = req.header('x-preview-problem');
+    if (problem) {
+      previewProblem(decodeURIComponent(problem));
+      res.json({ ok: true });
+      return;
+    }
+    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!body.length || body[0] !== 0xff || body[1] !== 0xd8) {
+      res.status(400).json({ error: 'expected a JPEG picture' });
+      return;
+    }
+    const levelHeader = req.header('x-stream-level');
+    const level = levelHeader ? Number(levelHeader) : NaN;
+    const mic = req.header('x-preview-mic');
+    acceptPreview(
+      body,
+      Number.isFinite(level) ? Math.max(-120, Math.min(0, level)) : undefined,
+      mic ? decodeURIComponent(mic) : undefined,
+    );
+    res.json({ ok: true });
+  },
+);
 
 app.post(
   '/api/stream/chunk',
@@ -666,6 +707,21 @@ app.get('/api/admin/smart-switch', requireAdmin, (_req, res) => {
 
 app.get('/api/admin/stream', requireAdmin, (_req, res) => {
   res.json(streamOverview());
+});
+
+/** The preview's status; asking keeps the display sending pictures. */
+app.get('/api/admin/stream/preview', requireAdmin, (_req, res) => {
+  wantPreview();
+  res.json(previewStatus());
+});
+
+app.get('/api/admin/stream/preview.jpg', requireAdmin, (_req, res) => {
+  const jpeg = previewImage();
+  if (!jpeg) {
+    res.status(404).end();
+    return;
+  }
+  res.set('Cache-Control', 'no-store').type('image/jpeg').send(jpeg);
 });
 
 app.post('/api/admin/stream/start', requireAdmin, (_req, res) => {

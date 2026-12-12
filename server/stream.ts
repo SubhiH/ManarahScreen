@@ -93,7 +93,7 @@ const SOURCE_LEASE_MS = 10_000;
  * Louder than this counts as sound. A connected mic or mixer with nothing
  * said sits well below it (around -70 dBFS or lower); speech peaks far above.
  */
-const SOUND_DB = -50;
+export const SOUND_DB = -50;
 
 export function resolveFfmpeg(): string {
   if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
@@ -146,6 +146,10 @@ export class Streamer {
   private run: Run | null = null;
   private pushers = new Map<DestinationId, Pusher>();
   private lastChunkAt = 0;
+  /** Why the last encoder stopped, kept after it's gone so Admin can say what's wrong. */
+  private lastEncoderError: string | undefined;
+  private ffmpegCheck: { ok: boolean; version?: string; error?: string; at: number } | null = null;
+  private ffmpegChecking = false;
   private sourceError: string | undefined;
   private lease: { client: string; until: number } | null = null;
   private watchdog: NodeJS.Timeout | null = null;
@@ -161,12 +165,48 @@ export class Streamer {
     return this.on;
   }
 
+  /**
+   * Whether FFmpeg can run here, for the checklist before going live. Checked
+   * once, and again every 30s while it fails (e.g. until npm install is run).
+   */
+  ffmpegStatus(): { ok: boolean; version?: string; error?: string } | null {
+    const c = this.ffmpegCheck;
+    if (!this.ffmpegChecking && (!c || (!c.ok && Date.now() - c.at > 30_000))) {
+      this.ffmpegChecking = true;
+      const done = (r: { ok: boolean; version?: string; error?: string }) => {
+        this.ffmpegCheck = { ...r, at: Date.now() };
+        this.ffmpegChecking = false;
+      };
+      try {
+        const proc = spawn(this.ffmpeg, ['-hide_banner', '-version'], { windowsHide: true });
+        let out = '';
+        proc.stdout.on('data', (b: Buffer) => (out += b.toString()));
+        proc.on('error', (err) => done({ ok: false, error: this.describeSpawnError(err) }));
+        proc.on('close', (code) => {
+          if (!this.ffmpegChecking) return; // the error handler already answered
+          const version = out.match(/ffmpeg version (\S+)/)?.[1];
+          done(code === 0 ? { ok: true, version } : { ok: false, error: `FFmpeg failed to start (exit code ${code}).` });
+        });
+      } catch (err) {
+        done({ ok: false, error: this.describeSpawnError(err as Error) });
+      }
+    }
+    return c ? { ok: c.ok, version: c.version, error: c.error } : null;
+  }
+
+  private describeSpawnError(err: Error): string {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT'
+      ? `FFmpeg was not found (${this.ffmpeg}). Run "npm install" on the display PC (it downloads FFmpeg), then restart the server.`
+      : `FFmpeg could not start: ${err.message}`;
+  }
+
   /** Go Live. Add where to send it with setDestination / setDestinationState. */
   start(quality: StreamQuality) {
     this.stopAll();
     this.on = true;
     this.quality = quality;
     this.sourceError = undefined;
+    this.lastEncoderError = undefined;
     this.lastChunkAt = 0;
     this.watchdog = setInterval(() => this.checkSource(), 2_000);
     this.log(`on at ${quality}`);
@@ -295,7 +335,7 @@ export class Streamer {
         running: !!this.run,
         fps: this.run?.fps,
         speed: this.run?.speed,
-        error: this.run?.encoderError,
+        error: this.run?.encoderError ?? this.lastEncoderError,
       },
       destinations: [...this.pushers.values()].map((p) => ({ ...p.status })),
       ffmpeg: this.ffmpeg,
@@ -393,10 +433,9 @@ export class Streamer {
     );
 
     encoder.on('error', (err) => {
-      run.encoderError =
-        (err as NodeJS.ErrnoException).code === 'ENOENT'
-          ? `FFmpeg was not found (${this.ffmpeg}). Run "npm install" on the display PC, or set FFMPEG_PATH in .env.`
-          : err.message;
+      run.encoderError = this.describeSpawnError(err);
+      this.lastEncoderError = run.encoderError;
+      this.ffmpegCheck = { ok: false, error: run.encoderError, at: Date.now() };
       this.log(run.encoderError);
     });
     encoder.stdin.on('error', () => {
@@ -406,21 +445,26 @@ export class Streamer {
       // A stopped encoder still flushes its last output; it must not reach
       // the platforms mixed into the next recording.
       if (this.run !== run) return;
+      this.lastEncoderError = undefined;
       for (const p of this.pushers.values()) this.feedPusher(p, buf);
     });
     readLines(encoder.stderr, (line) => {
-      const [k, v] = line.split('=');
-      if (k === 'fps') run.fps = Math.round(Number(v));
-      else if (k === 'speed') run.speed = v?.trim();
-      else if (!line.includes('=')) {
-        run.encoderError = this.mask(line).slice(0, 300);
-        this.log(`encoder: ${run.encoderError}`);
+      // -progress reports are key=value lines; anything else is FFmpeg complaining.
+      if (/^[a-z0-9_]+=/.test(line)) {
+        const [k, v] = line.split('=');
+        if (k === 'fps') run.fps = Math.round(Number(v));
+        else if (k === 'speed') run.speed = v?.trim();
+        return;
       }
+      run.encoderError = this.mask(line).slice(0, 300);
+      this.log(`encoder: ${run.encoderError}`);
     });
     encoder.on('close', (code) => {
       if (this.run === run) {
+        // It stopped by itself (we clear this.run before stopping it on purpose).
         this.run = null;
-        if (this.on && code) this.log(`encoder exited (${code}); waiting for the display to start a new recording`);
+        this.lastEncoderError = run.encoderError ?? `FFmpeg stopped unexpectedly (exit code ${code}).`;
+        if (this.on) this.log(`encoder exited (${code}); waiting for the display to start a new recording`);
       }
     });
   }
@@ -534,6 +578,7 @@ export class Streamer {
     }
     this.pushers.clear();
     this.sourceError = undefined;
+    this.lastEncoderError = undefined;
   }
 }
 

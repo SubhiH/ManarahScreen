@@ -79,7 +79,8 @@ Each stream uses about 150 of the 10,000 free daily API units. If creating the b
 
 Under the Go live button:
 
-- **Before going live:** whether the display page is open on the display PC, YouTube is linked (and which channel and privacy), and Facebook has a stream key.
+- **Before going live:** whether the display page is open on the display PC, YouTube is linked (and which channel and privacy), Facebook has a stream key, and FFmpeg can run.
+- **Show preview:** a picture of exactly what goes out (camera, title banner, logo), refreshed every second, with the mic's level. It works before going live (the display PC opens the camera just for the preview) and while live.
 - **While live:**
   - **Video:** coming in from the display, with its frame rate.
   - **Sound:** the mic's level, as a meter. The row turns amber after 20 seconds of quiet. That's normal between talks; if someone is speaking, check the mic and the mixer.

@@ -173,6 +173,8 @@ export type StreamStatus = {
       startingSince?: number;
     };
   };
+  /** Whether FFmpeg (the streaming engine) runs on the display PC; null while first checked. */
+  engine: { ok: boolean; version?: string; error?: string } | null;
   schedule: {
     current?: { title: string; end: number };
     next?: { title: string; start: number };

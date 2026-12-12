@@ -1,0 +1,103 @@
+import { SOUND_DB } from './stream';
+
+/**
+ * A preview of the stream for Admin: what the camera shows with the title
+ * banner and logo on it, and how loud the mic is — before going live, and
+ * while live.
+ *
+ * Only while someone looks at it: Admin asks every second, and the display
+ * PC (which sees `previewWanted()` in its check-ins) sends a small picture
+ * about once a second, plus the mic level when it isn't streaming.
+ */
+
+/** Keep sending pictures this long after Admin last asked. */
+const WANTED_MS = 8_000;
+
+let wantedUntil = 0;
+let image: { jpeg: Buffer; at: number; micProblem?: string } | null = null;
+let problem: { message: string; at: number } | null = null;
+let sound: { level: number; at: number; lastSoundAt: number | null; since: number } | null = null;
+
+export function previewWanted(): boolean {
+  return Date.now() < wantedUntil;
+}
+
+/** One display tab makes the preview, like one sends the stream; it keeps the job while it checks in. */
+let lease: { client: string; until: number } | null = null;
+const LEASE_MS = 10_000;
+
+export function claimPreview(client: string): boolean {
+  if (!client || !previewWanted()) return false;
+  const now = Date.now();
+  if (!lease || lease.until < now || lease.client === client) {
+    lease = { client, until: now + LEASE_MS };
+    return true;
+  }
+  return false;
+}
+
+/** Admin is looking at the preview. */
+export function wantPreview() {
+  if (!previewWanted()) {
+    // A fresh look: don't show a picture or level from minutes ago.
+    image = null;
+    problem = null;
+    sound = null;
+  }
+  wantedUntil = Date.now() + WANTED_MS;
+}
+
+/**
+ * A picture from the display, and the mic level (dBFS) when it measured one,
+ * or why there's no sound.
+ */
+export function acceptPreview(jpeg: Buffer, level?: number, micProblem?: string) {
+  const now = Date.now();
+  image = { jpeg, at: now, micProblem: micProblem?.slice(0, 300) };
+  problem = null;
+  if (level !== undefined) {
+    const loud = level > SOUND_DB;
+    sound = {
+      level,
+      at: now,
+      lastSoundAt: loud ? now : (sound?.lastSoundAt ?? null),
+      since: sound?.since ?? now,
+    };
+  }
+}
+
+/** The display couldn't make a preview (no camera, blocked, old Chrome…). */
+export function previewProblem(message: string) {
+  problem = { message: message.slice(0, 300), at: Date.now() };
+}
+
+export function previewImage(): Buffer | null {
+  return image?.jpeg ?? null;
+}
+
+export function previewStatus(): {
+  /** When the latest picture arrived (ms epoch); undefined if none yet. */
+  at?: number;
+  /** Seconds since that picture. */
+  age?: number;
+  problem?: string;
+  /** Why the preview has no sound (no mic, blocked…). */
+  micProblem?: string;
+  /** The mic, measured for the preview (not while live: the stream status has it then). */
+  sound?: { level: number; quietFor: number };
+} {
+  const now = Date.now();
+  const freshSound = sound && now - sound.at < 5_000 ? sound : null;
+  return {
+    at: image?.at,
+    age: image ? Math.round((now - image.at) / 1000) : undefined,
+    problem: problem && (!image || problem.at > image.at) ? problem.message : undefined,
+    micProblem: image?.micProblem,
+    sound: freshSound
+      ? {
+          level: Math.round(freshSound.level),
+          quietFor: Math.round((now - (freshSound.lastSoundAt ?? freshSound.since)) / 1000),
+        }
+      : undefined,
+  };
+}
