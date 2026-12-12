@@ -456,6 +456,8 @@ export class Streamer {
         else if (k === 'speed') run.speed = v?.trim();
         return;
       }
+      // Stopped on purpose (Stop, or a new recording): it complains that its input ended mid-way. Not a problem.
+      if (this.run !== run) return;
       run.encoderError = this.mask(line).slice(0, 300);
       this.log(`encoder: ${run.encoderError}`);
     });

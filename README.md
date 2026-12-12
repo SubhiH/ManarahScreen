@@ -53,7 +53,7 @@ How it works: the display page (open in Chrome **on the display PC**, at `http:/
 1. `npm install` on the display PC (downloads FFmpeg via `ffmpeg-static`).
 2. **Facebook Page** (optional): facebook.com/live/producer → your Page → Streaming software → Advanced settings → turn on *Persistent stream key*. Paste the server URL and stream key into Admin → Live Stream → Facebook Page.
 3. **YouTube** (optional): either paste the stream key from YouTube Studio (title and privacy then come from YouTube Studio), or connect the YouTube account so Admin chooses them (below).
-4. Upload the logo and pick the banner colour under *Title banner and logo on the stream*. The preview shows what viewers will see.
+4. Under *Stream picture*, upload the logo and pick the banner style (Classic, or Rounded like a name tag) and colour. The live preview beside them shows what viewers will see.
 
 ### Connect YouTube (title and public / unlisted / private from Admin)
 
@@ -80,7 +80,7 @@ Each stream uses about 150 of the 10,000 free daily API units. If creating the b
 Under the Go live button:
 
 - **Before going live:** whether the display page is open on the display PC, YouTube is linked (and which channel and privacy), Facebook has a stream key, and FFmpeg can run.
-- **Show preview:** a picture of exactly what goes out (camera, title banner, logo), refreshed every second, with the mic's level. It works before going live (the display PC opens the camera just for the preview) and while live.
+- **Stream picture:** a preview of exactly what goes out (camera, title banner, logo), refreshed every second, with the mic's level. It shows whenever the Live Stream tab is open: before going live the display PC opens the camera just for it, and while live it shows the stream itself.
 - **While live:**
   - **Video:** coming in from the display, with its frame rate.
   - **Sound:** the mic's level, as a meter. The row turns amber after 20 seconds of quiet. That's normal between talks; if someone is speaking, check the mic and the mixer.
@@ -93,7 +93,8 @@ Under the Go live button:
 - If the server restarts while streaming, it resumes on its own (on the same YouTube video when the account is connected).
 - If the display has no microphone, the stream carries silence (platforms expect a sound track) and the Sound check says so.
 - If the camera or recording freezes, the display restarts the recording by itself within about 10 seconds.
-- Facebook sometimes waits for someone to press **Go live** in Live Producer after the preview appears. Check on the first test stream.
+- With a stream key, Facebook doesn't publish by itself: every time, once the stream is running, press **Go live** in Facebook Live Producer (the preview appears there within a minute). The post's title is set there too.
+- With a YouTube stream key (account not connected), YouTube reuses the title, description and thumbnail of the last stream; change them in YouTube Studio, or connect the account so each stream gets the title set in Admin.
 - Troubleshooting on the display PC: in Chrome's DevTools console, `__manarahStream` shows recordings, frames and recent restarts.
 
 ## Notes

@@ -114,6 +114,7 @@ export async function runSync(): Promise<SyncResult> {
 }
 
 let job: ScheduledTask | null = null;
+let jobExpr = '';
 let slideTimer: NodeJS.Timeout | null = null;
 let slideTimerMinutes = -1;
 
@@ -143,13 +144,15 @@ function scheduleSlideSync() {
 
 export function scheduleDailySync() {
   scheduleSlideSync();
+  const { dailySyncTime } = getSettings();
+  const [hh, mm] = dailySyncTime.split(':').map((x) => Number(x));
+  const expr = `${isNaN(mm) ? 0 : mm} ${isNaN(hh) ? 3 : hh} * * *`;
+  if (job && expr === jobExpr) return; // called after every settings save; only re-register on a change
   if (job) {
     job.stop();
     job = null;
   }
-  const { dailySyncTime } = getSettings();
-  const [hh, mm] = dailySyncTime.split(':').map((x) => Number(x));
-  const expr = `${isNaN(mm) ? 0 : mm} ${isNaN(hh) ? 3 : hh} * * *`;
+  jobExpr = expr;
   job = cron.schedule(expr, () => {
     runSync().catch((e) => console.error('[sync] failed', e));
   });

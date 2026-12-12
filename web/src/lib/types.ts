@@ -189,6 +189,8 @@ export type StreamOverlay = {
   subtitle: string;
   /** Banner accent, '#rrggbb'. */
   color: string;
+  /** classic: dark panel with a colour bar; rounded: a pill filled with the colour. */
+  style?: 'classic' | 'rounded';
   /** URL of the logo for the top-right corner, or null for none. */
   logo: string | null;
 };

@@ -134,6 +134,7 @@ export type SettingsShape = {
   streamOverlayTitle: boolean;      // burn the title banner into the stream (bottom left)
   streamOverlayLogo: boolean;       // burn the logo into the stream (top right)
   streamOverlayColor: string;       // banner accent, '#rrggbb'
+  streamOverlayStyle: 'classic' | 'rounded'; // dark panel with a colour bar, or a rounded pill in the colour
   streamLogoFile: string;           // file name in data/ ('' = no logo)
   streamLogoVersion: number;        // bumped on every upload, busts the display's cache
   streamYoutubePrivacy: 'public' | 'unlisted' | 'private'; // when the YouTube account is connected
@@ -203,6 +204,7 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   streamOverlayTitle: true,
   streamOverlayLogo: true,
   streamOverlayColor: '#d4af37',
+  streamOverlayStyle: 'classic',
   streamLogoFile: '',
   streamLogoVersion: 0,
   streamYoutubePrivacy: 'unlisted',

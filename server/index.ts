@@ -158,6 +158,7 @@ function streamOverlay(s: SettingsShape) {
     title: s.streamOverlayTitle ? s.streamTitle : '',
     subtitle: s.streamOverlayTitle ? s.streamSubtitle : '',
     color: s.streamOverlayColor,
+    style: s.streamOverlayStyle,
     logo: s.streamOverlayLogo && s.streamLogoFile ? `/api/stream/logo?v=${s.streamLogoVersion}` : null,
   };
 }
@@ -562,6 +563,10 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
   }
   if (body.streamOverlayColor !== undefined && !/^#[0-9a-f]{6}$/i.test(String(body.streamOverlayColor))) {
     res.status(400).json({ error: 'streamOverlayColor must be a #rrggbb colour' });
+    return;
+  }
+  if (body.streamOverlayStyle !== undefined && !['classic', 'rounded'].includes(body.streamOverlayStyle)) {
+    res.status(400).json({ error: 'streamOverlayStyle must be classic or rounded' });
     return;
   }
   if (

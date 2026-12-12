@@ -61,6 +61,7 @@ export const api = {
         streamOverlayTitle: boolean;
         streamOverlayLogo: boolean;
         streamOverlayColor: string;
+        streamOverlayStyle: 'classic' | 'rounded';
         streamLogoFile: string;
         streamLogoVersion: number;
         streamYoutubePrivacy: 'public' | 'unlisted' | 'private';

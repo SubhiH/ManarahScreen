@@ -230,6 +230,39 @@ function Card({ title, children }: { title: string; children: React.ReactNode })
   );
 }
 
+/** A card that starts folded, showing a one-line summary (e.g. what's set up) next to its title. */
+function CollapsibleCard({
+  title,
+  summary,
+  tone = 'off',
+  children,
+}: {
+  title: string;
+  summary?: string;
+  tone?: 'ok' | 'bad' | 'off';
+  children: React.ReactNode;
+}) {
+  return (
+    <details className="group mb-4 rounded-xl border border-theme-border/10 bg-theme-surface/60">
+      <summary className="flex cursor-pointer list-none items-center gap-3 p-5 [&::-webkit-details-marker]:hidden">
+        <span className="text-theme-text-dim transition-transform group-open:rotate-90">▸</span>
+        <h2 className="text-base font-semibold text-theme-accent">{title}</h2>
+        {summary && (
+          <span
+            className={cn(
+              'truncate text-sm',
+              tone === 'ok' ? 'text-emerald-400' : tone === 'bad' ? 'text-red-400' : 'text-theme-text-dim',
+            )}
+          >
+            {summary}
+          </span>
+        )}
+      </summary>
+      <div className="flex flex-col gap-4 px-5 pb-5">{children}</div>
+    </details>
+  );
+}
+
 function Field({
   label,
   children,
@@ -719,23 +752,29 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
   return (
     <>
       <GoLiveCard s={s} st={st} />
+      <StreamPictureCard s={s} save={save} st={st} />
       <StreamScheduleCard s={s} save={save} />
-      <StreamOverlayCard s={s} save={save} title={st?.title ?? s.streamTitle} subtitle={st?.subtitle ?? s.streamSubtitle} />
+      <h3 className="mb-3 mt-8 text-sm font-semibold uppercase tracking-wide text-theme-text-dim">Setup</h3>
       <YoutubeCard s={s} save={save} st={st} />
-      <Card title="Facebook Page">
+      <CollapsibleCard
+        title="Facebook Page"
+        summary={!s.streamFacebookEnabled ? 'Off' : s.streamFacebookKey ? 'Stream key saved' : 'Not set up yet'}
+        tone={!s.streamFacebookEnabled ? 'off' : s.streamFacebookKey ? 'ok' : 'bad'}
+      >
         <Field label="Stream to Facebook">
           <Toggle value={s.streamFacebookEnabled} onChange={(v) => save({ streamFacebookEnabled: v })} />
         </Field>
         <div className="text-xs text-theme-text-dim/70">
           facebook.com/live/producer → choose your Page → Streaming software. Turn on “Persistent stream key” under
-          Advanced settings so the key stays the same, then copy the Server URL and Stream key. The Facebook post's
-          title is set there; the title banner (above) shows on the video itself. If the Page doesn't show the stream as
-          live by itself, press Go live in Live Producer once the preview appears.
+          Advanced settings so the key stays the same, then copy the Server URL and Stream key below.{' '}
+          <b>Facebook doesn't publish by itself:</b> each time, once the stream has started, open Live Producer (the
+          preview appears there within a minute) and press <b>Go live</b>. The post's title is set there too; the
+          title banner shows on the video itself.
         </div>
         <StreamKeyFields s={s} urlKey="streamFacebookUrl" keyKey="streamFacebookKey" />
-      </Card>
+      </CollapsibleCard>
 
-      <Card title="Quality">
+      <CollapsibleCard title="Quality" summary={s.streamQuality}>
         <Field
           label="Resolution"
           hint="The display PC uploads one copy per platform. 720p needs about 7 Mbit/s of upload for both, 1080p about 10 Mbit/s. Applies the next time the stream starts."
@@ -758,7 +797,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
             ))}
           </div>
         </Field>
-      </Card>
+      </CollapsibleCard>
     </>
   );
 }
@@ -844,7 +883,6 @@ function GoLiveCard({ s, st }: { s: SettingsState; st?: StreamStatus }) {
       )}
 
       {st && (on ? <LiveChecks st={st} /> : <ReadyChecks s={s} st={st} />)}
-      <StreamPreview st={st} />
     </Card>
   );
 }
@@ -880,7 +918,11 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
         <StatusRow
           tone={yt.problem ? 'wait' : 'ok'}
           label="YouTube"
-          text={yt.problem ? `Stream key saved, but: ${yt.problem}` : 'Stream key saved'}
+          text={
+            yt.problem
+              ? `Stream key saved, but: ${yt.problem}`
+              : 'Stream key saved. The YouTube title comes from YouTube Studio (it reuses your last one); connect the account under Setup to set it from here.'
+          }
         />
       ) : (
         <StatusRow tone="bad" label="YouTube" text={yt.problem ?? 'Not linked yet: connect the account below.'} />
@@ -888,7 +930,11 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
       {!s.streamFacebookEnabled ? (
         <StatusRow tone="off" label="Facebook" text="Off" />
       ) : s.streamFacebookKey ? (
-        <StatusRow tone="ok" label="Facebook" text="Stream key saved. Facebook confirms the link once the stream starts." />
+        <StatusRow
+          tone="ok"
+          label="Facebook"
+          text="Stream key saved. After going live, press Go live in Facebook Live Producer to publish it."
+        />
       ) : (
         <StatusRow tone="bad" label="Facebook" text="No stream key yet: add it under Facebook Page below." />
       )}
@@ -906,7 +952,7 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
       <StatusRow
         tone="off"
         label="Camera & sound"
-        text="Press Show preview below to check the camera, the sound, and where the title and logo sit."
+        text="See the preview below: it shows the camera, the title and logo, and the mic's level before you go live."
       />
     </div>
   );
@@ -925,82 +971,19 @@ function LiveChecks({ st }: { st: StreamStatus }) {
       {st.receiving && <SoundCheck st={st} />}
       {st.destinations.map((d) => {
         const c = destinationCheck(d, d.id === 'youtube' ? st.youtube.health : undefined);
-        return <StatusRow key={d.id} tone={c.tone} label={d.label} text={c.text} link={d.watchUrl} />;
+        const facebook = d.id === 'facebook' && d.state === 'live';
+        return (
+          <StatusRow
+            key={d.id}
+            tone={c.tone}
+            label={d.label}
+            text={c.text}
+            link={facebook ? 'https://www.facebook.com/live/producer' : d.watchUrl}
+            linkText={facebook ? 'Open Live Producer ↗' : undefined}
+          />
+        );
       })}
       {st.youtube.note && <span className="text-xs text-amber-400">{st.youtube.note}</span>}
-    </div>
-  );
-}
-
-/**
- * What the stream looks like (camera, title banner, logo) and how loud the
- * mic is, from the display PC — before going live and while live.
- */
-function StreamPreview({ st }: { st?: StreamStatus }) {
-  const [show, setShow] = useState(false);
-  const previewQ = useQuery({
-    queryKey: ['admin-stream-preview'],
-    queryFn: () => api.adminStreamPreview(),
-    refetchInterval: 1_000,
-    enabled: show,
-  });
-  const p = previewQ.data;
-  const live = !!st?.on;
-  const sound = live ? st?.sound : p?.sound;
-  const waiting = !p?.at;
-  const stale = p?.age !== undefined && p.age > 5;
-
-  return (
-    <div className="flex flex-col gap-3">
-      <div>
-        <button type="button" onClick={() => setShow((v) => !v)} className={btnSecondary}>
-          {show ? 'Hide preview' : 'Show preview'}
-        </button>
-      </div>
-      {show && (
-        <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
-          <span className="font-medium text-theme-text-dim">
-            {live ? 'What viewers see' : 'Preview — exactly what will go out when you go live'}
-          </span>
-          <div className="relative aspect-video w-full max-w-2xl overflow-hidden rounded-md bg-black">
-            {p?.at && (
-              <img
-                src={`/api/admin/stream/preview.jpg?at=${p.at}`}
-                alt="Stream preview"
-                className="absolute inset-0 h-full w-full object-contain"
-              />
-            )}
-            {(waiting || stale) && (
-              <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-theme-text-dim">
-                {p?.problem ??
-                  (stale
-                    ? `No new picture for ${fmtDuration(p?.age ?? 0)} — is the display page still open on the display PC?`
-                    : st && !st.displayOpen
-                      ? 'The display page isn\'t open on the display PC. Open http://localhost:4000/ there.'
-                      : 'Opening the camera on the display PC (a few seconds)…')}
-              </div>
-            )}
-          </div>
-          {p?.problem && !waiting && <span className="text-xs text-red-400">{p.problem}</span>}
-          {!live && p?.micProblem ? (
-            <StatusRow tone="bad" label="Sound" text={p.micProblem} />
-          ) : sound ? (
-            <StatusRow
-              tone={sound.quietFor >= QUIET_WARN_SECONDS ? 'wait' : 'ok'}
-              label="Sound"
-              text={
-                sound.quietFor >= 3
-                  ? `Quiet for ${fmtDuration(sound.quietFor)} — speak into the mic to check it.`
-                  : 'Coming in'
-              }
-            >
-              <LevelBar level={sound.level} quiet={sound.quietFor >= QUIET_WARN_SECONDS} />
-            </StatusRow>
-          ) : (
-            !waiting && <StatusRow tone="wait" label="Sound" text="Measuring…" />
-          )}
-        </div>
-      )}
     </div>
   );
 }
@@ -1060,7 +1043,12 @@ function destinationCheck(
     return { tone: d.state === 'error' ? 'bad' : 'wait', text: d.message ?? DEST_STATE_TEXT[d.state] };
   }
   const since = d.liveSince ? fmtDuration((Date.now() - d.liveSince) / 1000) : '';
-  if (d.id === 'facebook') return { tone: 'ok', text: `Facebook is receiving it${since ? ` · ${since}` : ''}` };
+  if (d.id === 'facebook') {
+    return {
+      tone: 'ok',
+      text: `Facebook is receiving it${since ? ` · ${since}` : ''}. To publish it, press Go live in Live Producer.`,
+    };
+  }
   // YouTube with a stream key (no account linked), or not checked yet.
   if (!health) return { tone: 'ok', text: `YouTube is receiving it${since ? ` · ${since}` : ''}` };
   if (health.error) return { tone: 'ok', text: `Sending for ${since} · couldn't check with YouTube: ${health.error}` };
@@ -1121,12 +1109,14 @@ function StatusRow({
   label,
   text,
   link,
+  linkText = 'Watch ↗',
   children,
 }: {
   tone: 'ok' | 'wait' | 'bad' | 'off';
   label: string;
   text: string;
   link?: string;
+  linkText?: string;
   children?: React.ReactNode;
 }) {
   return (
@@ -1151,7 +1141,7 @@ function StatusRow({
             <>
               {' · '}
               <a href={link} target="_blank" rel="noreferrer" className="text-theme-accent hover:underline">
-                Watch ↗
+                {linkText}
               </a>
             </>
           )}
@@ -1420,23 +1410,38 @@ function StreamScheduleCard({ s, save }: { s: SettingsState; save: SaveFn }) {
 
 const OVERLAY_COLORS = ['#d4af37', '#10b981', '#0ea5e9', '#8b5cf6', '#dc2626', '#ffffff'];
 
-function StreamOverlayCard({
-  s,
-  save,
-  title,
-  subtitle,
-}: {
-  s: SettingsState;
-  save: SaveFn;
-  title: string;
-  subtitle: string;
-}) {
+/**
+ * The stream's picture: a live preview from the display PC (the camera with
+ * the title banner and logo, exactly as it goes out) next to the controls for
+ * the banner and logo, so a change can be checked straight away.
+ */
+function StreamPictureCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: StreamStatus }) {
   const qc = useQueryClient();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [color, setColor] = useState(s.streamOverlayColor);
   const [logoResult, setLogoResult] = useState<string>();
   const logoUrl = s.streamLogoFile ? `/api/stream/logo?v=${s.streamLogoVersion}` : null;
+  const title = st?.title ?? s.streamTitle;
+  const subtitle = st?.subtitle ?? s.streamSubtitle;
+
+  // Asking keeps the display PC sending a picture about once a second.
+  const previewQ = useQuery({
+    queryKey: ['admin-stream-preview'],
+    queryFn: () => api.adminStreamPreview(),
+    refetchInterval: 1_000,
+  });
+  const p = previewQ.data;
+  const live = !!st?.on;
+  const hasPicture = !!p?.at && (p.age ?? 0) <= 5;
+  const waitingText =
+    p?.problem ??
+    (p?.at && (p.age ?? 0) > 5
+      ? `No new picture for ${fmtDuration(p.age ?? 0)}. Is the display page still open on the display PC?`
+      : st && !st.displayOpen
+        ? "The display page isn't open on the display PC (http://localhost:4000/), so this is a sample picture."
+        : 'Opening the camera on the display PC (a few seconds)…');
+  const sound = live ? st?.sound : p?.sound;
 
   // The colour picker fires while dragging: save once it settles.
   useEffect(() => {
@@ -1466,11 +1471,12 @@ function StreamOverlayCard({
     title: s.streamOverlayTitle ? title : '',
     subtitle: s.streamOverlayTitle ? subtitle : '',
     color,
+    style: s.streamOverlayStyle,
     logo: s.streamOverlayLogo ? logoUrl : null,
   };
   const overlayKey = JSON.stringify(overlay);
 
-  // Draw the preview with the same code the display uses on the stream.
+  // The sample picture (no camera yet), drawn with the same code the display uses on the stream.
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -1506,87 +1512,146 @@ function StreamOverlayCard({
     };
   }, [overlayKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const styleBtn = (active: boolean) =>
+    cn(
+      'rounded-md border px-4 py-2 text-sm font-semibold',
+      active
+        ? 'border-theme-accent bg-theme-accent/10 text-theme-accent'
+        : 'border-theme-border/10 text-theme-text-dim hover:bg-theme-border/5',
+    );
+
   return (
-    <Card title="Title banner and logo on the stream">
+    <Card title="Stream picture">
       <div className="text-sm text-theme-text-dim">
-        Drawn onto the video itself, so they show on YouTube and Facebook alike (not on the masjid screen). Changes
-        reach a running stream within a few seconds.
+        What goes out: the display PC's camera with the title banner and logo drawn on it, so YouTube and Facebook
+        show them alike (the masjid screen doesn't). Changes show here, and on a running stream, within a few seconds.
       </div>
-      <canvas
-        ref={canvasRef}
-        width={1280}
-        height={720}
-        className="w-full max-w-2xl rounded-md border border-theme-border/10"
-        aria-label="Preview of the stream overlay"
-      />
-      <div className="grid gap-4 md:grid-cols-2">
-        <Field label="Title banner (bottom left)">
-          <Toggle value={s.streamOverlayTitle} onChange={(v) => save({ streamOverlayTitle: v })} />
-        </Field>
-        <Field label="Logo (top right)">
-          <Toggle value={s.streamOverlayLogo} onChange={(v) => save({ streamOverlayLogo: v })} />
-        </Field>
-      </div>
-      <div className="flex flex-col gap-1.5">
-        <span className="text-sm font-medium text-theme-text-dim">Banner colour</span>
-        <div className="flex flex-wrap items-center gap-2">
-          {OVERLAY_COLORS.map((c) => (
-            <button
-              key={c}
-              type="button"
-              title={c}
-              aria-label={`Banner colour ${c}`}
-              onClick={() => setColor(c)}
-              className={cn(
-                'h-8 w-8 rounded-full border-2',
-                color.toLowerCase() === c ? 'border-theme-text' : 'border-transparent',
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+        <div className="flex flex-col gap-2">
+          <div className="relative aspect-video w-full overflow-hidden rounded-md border border-theme-border/10 bg-black">
+            <canvas
+              ref={canvasRef}
+              width={1280}
+              height={720}
+              className={cn('absolute inset-0 h-full w-full', hasPicture && 'invisible')}
+              aria-label="Sample of the title banner and logo"
+            />
+            {hasPicture && p?.at && (
+              <img
+                src={`/api/admin/stream/preview.jpg?at=${p.at}`}
+                alt="Stream preview"
+                className="absolute inset-0 h-full w-full object-contain"
+              />
+            )}
+            <span className="absolute left-2 top-2 rounded bg-black/60 px-2 py-0.5 text-xs font-medium text-white">
+              {hasPicture ? (live ? '● Live: what viewers see' : 'Preview from the display PC') : 'Sample picture'}
+            </span>
+          </div>
+          {!hasPicture && <span className="text-xs text-theme-text-dim">{waitingText}</span>}
+          {hasPicture && !live && p?.micProblem ? (
+            <StatusRow tone="bad" label="Sound" text={p.micProblem} />
+          ) : hasPicture && sound ? (
+            <StatusRow
+              tone={sound.quietFor >= QUIET_WARN_SECONDS ? 'wait' : 'ok'}
+              label="Sound"
+              text={
+                sound.quietFor >= 3
+                  ? `Quiet for ${fmtDuration(sound.quietFor)}${live ? '' : ' — speak into the mic to check it'}.`
+                  : 'Coming in'
+              }
+            >
+              <LevelBar level={sound.level} quiet={sound.quietFor >= QUIET_WARN_SECONDS} />
+            </StatusRow>
+          ) : null}
+        </div>
+
+        <div className="flex flex-col gap-4">
+          <Field label="Title banner (bottom left)">
+            <Toggle value={s.streamOverlayTitle} onChange={(v) => save({ streamOverlayTitle: v })} />
+          </Field>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium text-theme-text-dim">Banner style</span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => save({ streamOverlayStyle: 'classic' })}
+                className={styleBtn(s.streamOverlayStyle !== 'rounded')}
+              >
+                Classic
+              </button>
+              <button
+                type="button"
+                onClick={() => save({ streamOverlayStyle: 'rounded' })}
+                className={styleBtn(s.streamOverlayStyle === 'rounded')}
+              >
+                Rounded
+              </button>
+            </div>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium text-theme-text-dim">Banner colour</span>
+            <div className="flex flex-wrap items-center gap-2">
+              {OVERLAY_COLORS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  title={c}
+                  aria-label={`Banner colour ${c}`}
+                  onClick={() => setColor(c)}
+                  className={cn(
+                    'h-8 w-8 rounded-full border-2',
+                    color.toLowerCase() === c ? 'border-theme-text' : 'border-transparent',
+                  )}
+                  style={{ background: c }}
+                />
+              ))}
+              <input
+                type="color"
+                value={color}
+                onChange={(e) => setColor(e.target.value)}
+                className="h-8 w-12 cursor-pointer rounded border border-theme-border/10 bg-transparent"
+                aria-label="Custom banner colour"
+              />
+            </div>
+          </div>
+          <Field label="Logo (top right)">
+            <Toggle value={s.streamOverlayLogo} onChange={(v) => save({ streamOverlayLogo: v })} />
+          </Field>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center gap-3">
+              {logoUrl ? (
+                <img
+                  src={logoUrl}
+                  alt="Current logo"
+                  className="h-12 max-w-[10rem] rounded bg-theme-border/10 object-contain p-1"
+                />
+              ) : (
+                <span className="text-sm text-theme-text-dim/70">No logo yet.</span>
               )}
-              style={{ background: c }}
-            />
-          ))}
-          <input
-            type="color"
-            value={color}
-            onChange={(e) => setColor(e.target.value)}
-            className="h-8 w-12 cursor-pointer rounded border border-theme-border/10 bg-transparent"
-            aria-label="Custom banner colour"
-          />
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) uploadM.mutate(file);
+                  e.target.value = '';
+                }}
+              />
+              <button type="button" onClick={() => fileRef.current?.click()} className={btnSecondary}>
+                {uploadM.isPending ? 'Uploading…' : logoUrl ? 'Replace logo' : 'Upload logo'}
+              </button>
+              {logoUrl && (
+                <button type="button" onClick={() => removeM.mutate()} className={btnSecondary}>
+                  Remove
+                </button>
+              )}
+            </div>
+            {logoResult && <span className={resultCls(logoResult)}>{logoResult}</span>}
+            <span className="text-xs text-theme-text-dim/70">PNG with a transparent background looks best. Up to 5 MB.</span>
+          </div>
         </div>
-      </div>
-      <div className="flex flex-col gap-1.5">
-        <span className="text-sm font-medium text-theme-text-dim">Logo image</span>
-        <div className="flex flex-wrap items-center gap-3">
-          {logoUrl ? (
-            <img
-              src={logoUrl}
-              alt="Current logo"
-              className="h-12 max-w-[10rem] rounded bg-theme-border/10 object-contain p-1"
-            />
-          ) : (
-            <span className="text-sm text-theme-text-dim/70">No logo yet.</span>
-          )}
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) uploadM.mutate(file);
-              e.target.value = '';
-            }}
-          />
-          <button type="button" onClick={() => fileRef.current?.click()} className={btnSecondary}>
-            {uploadM.isPending ? 'Uploading…' : logoUrl ? 'Replace logo' : 'Upload logo'}
-          </button>
-          {logoUrl && (
-            <button type="button" onClick={() => removeM.mutate()} className={btnSecondary}>
-              Remove
-            </button>
-          )}
-          {logoResult && <span className={resultCls(logoResult)}>{logoResult}</span>}
-        </div>
-        <span className="text-xs text-theme-text-dim/70">PNG with a transparent background looks best. Up to 5 MB.</span>
       </div>
     </Card>
   );
@@ -1652,8 +1717,16 @@ function YoutubeCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: Str
   const clientDirty = clientId !== s.youtubeClientId || secret !== s.youtubeClientSecret;
   const clientSaved = !!s.youtubeClientId && !!s.youtubeClientSecret;
 
+  const summary = !s.streamYoutubeEnabled
+    ? { text: 'Off', tone: 'off' as const }
+    : yt?.connected
+      ? { text: `Linked to “${yt.channelTitle ?? 'your channel'}” · ${PRIVACY_TEXT[s.streamYoutubePrivacy]}`, tone: 'ok' as const }
+      : s.streamYoutubeKey
+        ? { text: 'Stream key saved · title comes from YouTube Studio', tone: 'ok' as const }
+        : { text: 'Not set up yet', tone: 'bad' as const };
+
   return (
-    <Card title="YouTube">
+    <CollapsibleCard title="YouTube" summary={summary.text} tone={summary.tone}>
       <Field label="Stream to YouTube">
         <Toggle value={s.streamYoutubeEnabled} onChange={(v) => save({ streamYoutubeEnabled: v })} />
       </Field>
@@ -1798,12 +1871,14 @@ function YoutubeCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: Str
         <div className="mt-3 flex flex-col gap-3">
           <div className="text-xs text-theme-text-dim/70">
             YouTube Studio → Create → Go live → Stream. Copy the Stream URL and Stream key. The default key stays the
-            same every time; title and privacy then come from YouTube Studio.
+            same every time, but YouTube then reuses the title, description and thumbnail of your last stream: change
+            them in YouTube Studio before going live, or connect the account above so each stream gets the title set
+            here.
           </div>
           <StreamKeyFields s={s} urlKey="streamYoutubeUrl" keyKey="streamYoutubeKey" />
         </div>
       </details>
-    </Card>
+    </CollapsibleCard>
   );
 }
 
