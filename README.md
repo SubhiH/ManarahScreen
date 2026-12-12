@@ -75,11 +75,22 @@ Each stream uses about 150 of the 10,000 free daily API units. If creating the b
 - **By hand:** set the title (and an optional second line, e.g. the speaker) and press **Go live**. Saving a new title while live changes the banner within seconds, and also renames the YouTube video when the account is connected. Press **Stop stream** when done.
 - **On a schedule:** under *Stream schedule*, add slots that repeat every week (e.g. Friday 12:15–13:00) or happen on one date, each with its own title. At the start of a slot the stream goes live with that title; at the end it stops. Go live and Stop still work in between. Back-to-back or overlapping slots run as one stream, and the title follows the newest slot.
 
+### Checks
+
+Under the Go live button:
+
+- **Before going live:** whether the display page is open on the display PC, YouTube is linked (and which channel and privacy), and Facebook has a stream key.
+- **While live:**
+  - **Video:** coming in from the display, with its frame rate.
+  - **Sound:** the mic's level, as a meter. The row turns amber after 20 seconds of quiet. That's normal between talks; if someone is speaking, check the mic and the mixer.
+  - **Facebook:** whether Facebook accepted the video.
+  - **YouTube:** with the account connected, Admin asks YouTube itself every 20 seconds whether the broadcast is on air and how good the signal is, and shows any problem YouTube reports. That includes a broadcast ended in YouTube Studio, or one that hasn't started after 90 seconds.
+
 ### Notes
 
 - Upload needed: roughly 7 Mbit/s at 720p or 10 Mbit/s at 1080p for both platforms (one copy each).
 - If the server restarts while streaming, it resumes on its own (on the same YouTube video when the account is connected).
-- If the display has no microphone, the stream carries silence (platforms expect a sound track) and the status box says so.
+- If the display has no microphone, the stream carries silence (platforms expect a sound track) and the Sound check says so.
 - If the camera or recording freezes, the display restarts the recording by itself within about 10 seconds.
 - Facebook sometimes waits for someone to press **Go live** in Live Producer after the preview appears. Check on the first test stream.
 - Troubleshooting on the display PC: in Chrome's DevTools console, `__manarahStream` shows recordings, frames and recent restarts.

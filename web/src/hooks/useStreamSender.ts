@@ -27,6 +27,8 @@ const debug = {
   emptyChunks: 0,
   bytes: 0,
   frames: 0,
+  /** Loudest mic level in the last piece sent (dBFS); null if not measured. */
+  soundDb: null as number | null,
   restarts: [] as string[],
 };
 (window as unknown as { __manarahStream: typeof debug }).__manarahStream = debug;
@@ -66,6 +68,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
     let blockedUntil = 0;
     let hasAudio = true;
     let compositor: Compositor | null = null;
+    let soundMeter: SoundMeter | null = null;
     /** Set when the overlay failed once: later recordings send the plain camera. */
     let overlayBroken = false;
     let overlay: StreamOverlay | null = null;
@@ -97,6 +100,8 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       tracks = [];
       compositor?.dispose();
       compositor = null;
+      soundMeter?.dispose();
+      soundMeter = null;
     };
 
     const restartSoon = (why: string, wait = RESTART_MS) => {
@@ -113,6 +118,9 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
         while (queue.length && session) {
           const mine = session;
           const piece = queue[0];
+          // The mic's level since the last piece, so Admin can show that sound is coming in.
+          const level = soundMeter?.take();
+          if (level !== undefined) debug.soundDb = Math.round(level);
           let res: Response;
           try {
             res = await fetch('/api/stream/chunk', {
@@ -123,6 +131,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
                 'X-Stream-Session': mine,
                 'X-Stream-Seq': String(seq),
                 'X-Stream-Audio': hasAudio ? '1' : '0',
+                ...(level !== undefined ? { 'X-Stream-Level': level.toFixed(1) } : {}),
               },
               body: piece,
             });
@@ -218,6 +227,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
 
         tracks = opened;
         recorder = rec;
+        soundMeter = audioTracks[0] ? startSoundMeter(audioTracks[0]) : null;
         session = newId();
         seq = 0;
         queue = [];
@@ -259,6 +269,8 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
         opened.forEach((t) => t.stop());
         compositor?.dispose();
         compositor = null;
+        soundMeter?.dispose();
+        soundMeter = null;
         running = false;
         blockedUntil = Date.now() + RETRY_AFTER_ERROR_MS;
         report(describeError(err, 'camera'));
@@ -399,6 +411,103 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
       processor = null;
     },
   };
+}
+
+/* ---------- mic level ---------- */
+
+type SoundMeter = {
+  /** Loudest level (dBFS) since the last call; undefined if no audio arrived meanwhile. */
+  take: () => number | undefined;
+  dispose: () => void;
+};
+
+type AudioTrackProcessor = new (init: { track: MediaStreamTrack }) => { readable: ReadableStream<AudioData> };
+
+/**
+ * Measures the mic from a copy of its track (Chrome's track processor: no
+ * AudioContext, so nothing waits for someone to click the display). Only
+ * levels leave this function.
+ */
+function startSoundMeter(mic: MediaStreamTrack): SoundMeter | null {
+  const w = window as unknown as { MediaStreamTrackProcessor?: AudioTrackProcessor };
+  if (!w.MediaStreamTrackProcessor) return null;
+  const track = mic.clone();
+  // Kept referenced for as long as it runs (see startCompositor).
+  let processor: { readable: ReadableStream<AudioData> } | null;
+  try {
+    processor = new w.MediaStreamTrackProcessor({ track });
+  } catch {
+    track.stop();
+    return null;
+  }
+  const reader = processor.readable.getReader();
+  let peak = 0;
+  let pieces = 0;
+  let stopped = false;
+  void (async () => {
+    try {
+      while (!stopped) {
+        const { value, done } = await reader.read();
+        if (done || !value) break;
+        try {
+          peak = Math.max(peak, peakOf(value));
+          pieces++;
+        } finally {
+          value.close();
+        }
+      }
+    } catch {
+      /* the track ended */
+    }
+  })();
+  return {
+    take() {
+      if (!pieces) return undefined;
+      const p = peak;
+      peak = 0;
+      pieces = 0;
+      return p > 0 ? Math.max(-120, 20 * Math.log10(p)) : -120;
+    },
+    dispose() {
+      stopped = true;
+      reader.cancel().catch(() => {});
+      track.stop();
+      processor = null;
+    },
+  };
+}
+
+/** Largest sample in a piece of audio, 0..1, whatever sample format Chrome hands over. */
+function peakOf(a: AudioData): number {
+  const format = a.format ?? 'f32-planar';
+  const planes = format.endsWith('-planar') ? a.numberOfChannels : 1;
+  let peak = 0;
+  for (let p = 0; p < planes; p++) {
+    const bytes = a.allocationSize({ planeIndex: p });
+    let samples: Float32Array | Int16Array | Int32Array | Uint8Array;
+    let scale: number;
+    let offset = 0;
+    if (format.startsWith('f32')) {
+      samples = new Float32Array(bytes / 4);
+      scale = 1;
+    } else if (format.startsWith('s16')) {
+      samples = new Int16Array(bytes / 2);
+      scale = 1 / 32768;
+    } else if (format.startsWith('s32')) {
+      samples = new Int32Array(bytes / 4);
+      scale = 1 / 2147483648;
+    } else {
+      samples = new Uint8Array(bytes);
+      scale = 1 / 128;
+      offset = 128;
+    }
+    a.copyTo(samples, { planeIndex: p });
+    for (let i = 0; i < samples.length; i++) {
+      const m = Math.abs(samples[i] - offset) * scale;
+      if (m > peak) peak = m;
+    }
+  }
+  return Math.min(1, peak);
 }
 
 /**

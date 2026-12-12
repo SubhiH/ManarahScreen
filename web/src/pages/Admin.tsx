@@ -843,38 +843,167 @@ function GoLiveCard({ s, st }: { s: SettingsState; st?: StreamStatus }) {
         </div>
       )}
 
-      {on && st && (
-        <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
-          <StatusRow tone={st.receiving ? 'ok' : 'wait'} label="Display PC" text={sourceText(st)} />
-          {st.receiving && st.sourceError && <span className="text-xs text-amber-400">{st.sourceError}</span>}
-          {st.encoder.error && !st.receiving && <span className="text-xs text-red-400">{st.encoder.error}</span>}
-          {st.destinations.map((d) => (
-            <StatusRow
-              key={d.id}
-              tone={d.state === 'live' ? 'ok' : d.state === 'error' ? 'bad' : 'wait'}
-              label={d.label}
-              text={
-                d.state === 'live' && d.liveSince
-                  ? `Live for ${fmtDuration((Date.now() - d.liveSince) / 1000)}`
-                  : d.message ?? DEST_STATE_TEXT[d.state]
-              }
-              link={d.watchUrl}
-            />
-          ))}
-          {st.youtube.note && <span className="text-xs text-amber-400">{st.youtube.note}</span>}
-        </div>
-      )}
+      {st && (on ? <LiveChecks st={st} /> : <ReadyChecks s={s} st={st} />)}
     </Card>
   );
 }
 
+const PRIVACY_TEXT = { public: 'Public', unlisted: 'Unlisted', private: 'Private' } as const;
+
+/** Before going live: is everything the stream needs in place? */
+function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
+  const yt = st.youtube;
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
+      <span className="font-medium text-theme-text-dim">Ready to go live?</span>
+      <StatusRow
+        tone={st.displayOpen ? 'ok' : 'bad'}
+        label="Display PC"
+        text={
+          st.displayOpen
+            ? 'The display page is open on the display PC.'
+            : st.otherDisplay
+              ? `The display page isn't open on the display PC itself (only one at ${st.otherDisplay}). Open http://localhost:4000/ on the display PC.`
+              : "The display page isn't open on the display PC. Open http://localhost:4000/ there."
+        }
+      />
+      {!s.streamYoutubeEnabled ? (
+        <StatusRow tone="off" label="YouTube" text="Off" />
+      ) : yt.connected ? (
+        <StatusRow
+          tone="ok"
+          label="YouTube"
+          text={`Linked to “${yt.channelTitle ?? 'your channel'}” · new streams are ${PRIVACY_TEXT[s.streamYoutubePrivacy]}`}
+        />
+      ) : s.streamYoutubeKey ? (
+        <StatusRow
+          tone={yt.problem ? 'wait' : 'ok'}
+          label="YouTube"
+          text={yt.problem ? `Stream key saved, but: ${yt.problem}` : 'Stream key saved'}
+        />
+      ) : (
+        <StatusRow tone="bad" label="YouTube" text={yt.problem ?? 'Not linked yet: connect the account below.'} />
+      )}
+      {!s.streamFacebookEnabled ? (
+        <StatusRow tone="off" label="Facebook" text="Off" />
+      ) : s.streamFacebookKey ? (
+        <StatusRow tone="ok" label="Facebook" text="Stream key saved. Facebook confirms the link once the stream starts." />
+      ) : (
+        <StatusRow tone="bad" label="Facebook" text="No stream key yet: add it under Facebook Page below." />
+      )}
+      <StatusRow
+        tone="off"
+        label="Camera & sound"
+        text="Checked once the stream starts: this box then shows the video and the mic's level."
+      />
+    </div>
+  );
+}
+
+/** While live: is the video coming in, is there sound, and do the platforms have it? */
+function LiveChecks({ st }: { st: StreamStatus }) {
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
+      <StatusRow tone={st.receiving ? 'ok' : 'wait'} label="Video" text={sourceText(st)} />
+      {st.receiving && st.sourceError && <span className="text-xs text-amber-400">{st.sourceError}</span>}
+      {st.encoder.error && !st.receiving && <span className="text-xs text-red-400">{st.encoder.error}</span>}
+      {st.receiving && <SoundCheck st={st} />}
+      {st.destinations.map((d) => {
+        const c = destinationCheck(d, d.id === 'youtube' ? st.youtube.health : undefined);
+        return <StatusRow key={d.id} tone={c.tone} label={d.label} text={c.text} link={d.watchUrl} />;
+      })}
+      {st.youtube.note && <span className="text-xs text-amber-400">{st.youtube.note}</span>}
+    </div>
+  );
+}
+
+/** Quiet for longer than this turns the Sound check amber. */
+const QUIET_WARN_SECONDS = 20;
+
+function SoundCheck({ st }: { st: StreamStatus }) {
+  if (st.silentAudio) {
+    return <StatusRow tone="bad" label="Sound" text="No microphone: viewers hear silence." />;
+  }
+  const snd = st.sound;
+  if (!snd) return <StatusRow tone="ok" label="Sound" text="Sending the mic (this Chrome doesn't report its level)." />;
+  const quiet = snd.quietFor >= QUIET_WARN_SECONDS;
+  return (
+    <StatusRow
+      tone={quiet ? 'wait' : 'ok'}
+      label="Sound"
+      text={
+        quiet
+          ? `Quiet for ${fmtDuration(snd.quietFor)}. Fine between talks; if someone is speaking, check the mic and the mixer.`
+          : snd.quietFor >= 3
+            ? `Coming in · quiet for ${fmtDuration(snd.quietFor)}`
+            : 'Coming in'
+      }
+    >
+      <span className="mt-1 flex items-center gap-2">
+        <span className="relative h-1.5 w-40 overflow-hidden rounded-full bg-theme-border/10">
+          <span
+            className={cn(
+              'absolute inset-y-0 left-0 rounded-full transition-[width] duration-300',
+              quiet ? 'bg-theme-text-dim/40' : 'bg-emerald-400',
+            )}
+            style={{ width: `${Math.max(0, Math.min(100, ((snd.level - METER_FLOOR_DB) / -METER_FLOOR_DB) * 100))}%` }}
+          />
+        </span>
+        <span className="tabular-nums text-xs text-theme-text-dim">{snd.level} dB</span>
+      </span>
+    </StatusRow>
+  );
+}
+
+/** After this long sending without YouTube starting the broadcast, say so. */
+const YOUTUBE_SLOW_START_MS = 90_000;
+
+function destinationCheck(
+  d: StreamDestinationStatus,
+  health: StreamStatus['youtube']['health'],
+): { tone: 'ok' | 'wait' | 'bad'; text: string } {
+  if (d.state !== 'live') {
+    return { tone: d.state === 'error' ? 'bad' : 'wait', text: d.message ?? DEST_STATE_TEXT[d.state] };
+  }
+  const since = d.liveSince ? fmtDuration((Date.now() - d.liveSince) / 1000) : '';
+  if (d.id === 'facebook') return { tone: 'ok', text: `Facebook is receiving it${since ? ` · ${since}` : ''}` };
+  // YouTube with a stream key (no account linked), or not checked yet.
+  if (!health) return { tone: 'ok', text: `YouTube is receiving it${since ? ` · ${since}` : ''}` };
+  if (health.error) return { tone: 'ok', text: `Sending for ${since} · couldn't check with YouTube: ${health.error}` };
+  const b = health.broadcast;
+  if (b === 'complete' || b === 'revoked' || !b) {
+    return {
+      tone: 'bad',
+      text: 'The broadcast was ended or removed on YouTube (YouTube Studio?), so viewers no longer see it. Stop, then Go live to start a new one.',
+    };
+  }
+  if (b === 'live') {
+    if (health.signal === 'bad') {
+      return { tone: 'wait', text: `On air, but YouTube reports a problem: ${health.issue ?? 'poor video signal'}` };
+    }
+    if (health.signal === 'noData') return { tone: 'wait', text: "On air, but YouTube isn't getting the video right now." };
+    return {
+      tone: 'ok',
+      text: `On air on YouTube${since ? ` · ${since}` : ''}${health.signal ? ` · signal ${health.signal === 'good' ? 'good' : 'OK'}` : ''}`,
+    };
+  }
+  const waited = health.startingSince ? Date.now() - health.startingSince : 0;
+  if (waited > YOUTUBE_SLOW_START_MS) {
+    return {
+      tone: 'bad',
+      text: `YouTube has the video but still hasn't started the broadcast after ${fmtDuration(waited / 1000)}. Check it in YouTube Studio.`,
+    };
+  }
+  return { tone: 'wait', text: 'YouTube has the video and is starting the broadcast (up to a minute)…' };
+}
+
 function sourceText(st: StreamStatus): string {
   if (st.receiving) {
+    const speed = parseFloat(st.encoder.speed ?? '');
     return [
-      'Sending video',
+      'Coming in from the display',
       st.encoder.fps ? `${st.encoder.fps} fps` : '',
-      st.encoder.speed ?? '',
-      st.silentAudio ? 'no microphone, so the stream is silent' : '',
+      speed && speed < 0.9 ? `the PC can't keep up (${st.encoder.speed}): try 720p under Quality` : '',
     ]
       .filter(Boolean)
       .join(' · ');
@@ -898,31 +1027,42 @@ function StatusRow({
   label,
   text,
   link,
+  children,
 }: {
-  tone: 'ok' | 'wait' | 'bad';
+  tone: 'ok' | 'wait' | 'bad' | 'off';
   label: string;
   text: string;
   link?: string;
+  children?: React.ReactNode;
 }) {
   return (
     <div className="flex items-start gap-2">
       <span
         className={cn(
           'mt-1.5 h-2 w-2 shrink-0 rounded-full',
-          tone === 'ok' ? 'bg-emerald-400' : tone === 'bad' ? 'bg-red-400' : 'bg-amber-400',
+          tone === 'ok'
+            ? 'bg-emerald-400'
+            : tone === 'bad'
+              ? 'bg-red-400'
+              : tone === 'off'
+                ? 'bg-theme-text-dim/30'
+                : 'bg-amber-400',
         )}
       />
       <span className="w-28 shrink-0 font-medium text-theme-text/90">{label}</span>
-      <span className="text-theme-text-dim">
-        {text}
-        {link && (
-          <>
-            {' · '}
-            <a href={link} target="_blank" rel="noreferrer" className="text-theme-accent hover:underline">
-              Watch ↗
-            </a>
-          </>
-        )}
+      <span className="flex flex-col text-theme-text-dim">
+        <span>
+          {text}
+          {link && (
+            <>
+              {' · '}
+              <a href={link} target="_blank" rel="noreferrer" className="text-theme-accent hover:underline">
+                Watch ↗
+              </a>
+            </>
+          )}
+        </span>
+        {children}
       </span>
     </div>
   );

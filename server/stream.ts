@@ -59,6 +59,12 @@ export type StreamStatus = {
   sourceError?: string;
   /** The display is sending video without sound (no microphone); silence is added. */
   silentAudio: boolean;
+  /**
+   * The mic, as the display measures it: the loudest level in the last second
+   * (dBFS, 0 is the loudest possible) and how many seconds it has been quiet.
+   * Undefined when not receiving or not measured.
+   */
+  sound?: { level: number; quietFor: number };
   encoder: { running: boolean; fps?: number; speed?: string; error?: string };
   destinations: DestinationStatus[];
   ffmpeg: string;
@@ -83,6 +89,11 @@ const HEALTHY_AFTER_MS = 5_000;
  * the recording every few seconds.
  */
 const SOURCE_LEASE_MS = 10_000;
+/**
+ * Louder than this counts as sound. A connected mic or mixer with nothing
+ * said sits well below it (around -70 dBFS or lower); speech peaks far above.
+ */
+const SOUND_DB = -50;
 
 export function resolveFfmpeg(): string {
   if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
@@ -119,6 +130,10 @@ type Run = {
   session: string;
   nextSeq: number;
   silentAudio: boolean;
+  startedAt: number;
+  /** Latest mic level from the display (dBFS); undefined if it doesn't measure. */
+  soundLevel?: number;
+  lastSoundAt?: number;
   encoder: ChildProcessWithoutNullStreams;
   encoderError?: string;
   fps?: number;
@@ -219,7 +234,7 @@ export class Streamer {
    * when the piece doesn't fit — the display then starts a new recording.
    */
   async acceptChunk(
-    piece: { client: string; session: string; seq: number; hasAudio: boolean },
+    piece: { client: string; session: string; seq: number; hasAudio: boolean; level?: number },
     data: Buffer,
   ): Promise<{ ok: boolean; busy?: boolean; reason?: string }> {
     const { session, seq } = piece;
@@ -235,6 +250,10 @@ export class Streamer {
     const run = this.run!;
     run.nextSeq = seq + 1;
     this.lastChunkAt = Date.now();
+    if (piece.level !== undefined && !run.silentAudio) {
+      run.soundLevel = piece.level;
+      if (piece.level > SOUND_DB) run.lastSoundAt = this.lastChunkAt;
+    }
     if (!data.length) return { ok: true };
     const stdin = run.encoder.stdin;
     if (stdin.destroyed || !stdin.writable) return { ok: false, reason: 'encoder stopped' };
@@ -255,13 +274,23 @@ export class Streamer {
   }
 
   status(): StreamStatus {
-    const ago = this.lastChunkAt ? (Date.now() - this.lastChunkAt) / 1000 : null;
+    const now = Date.now();
+    const ago = this.lastChunkAt ? (now - this.lastChunkAt) / 1000 : null;
+    const receiving = ago !== null && ago * 1000 < SOURCE_TIMEOUT_MS && !!this.run;
+    const run = this.run;
     return {
       on: this.on,
-      receiving: ago !== null && ago * 1000 < SOURCE_TIMEOUT_MS && !!this.run,
+      receiving,
       lastChunkAgo: ago === null ? null : Math.round(ago),
       sourceError: this.sourceError,
-      silentAudio: !!this.run?.silentAudio,
+      silentAudio: !!run?.silentAudio,
+      sound:
+        receiving && run && run.soundLevel !== undefined
+          ? {
+              level: Math.round(run.soundLevel),
+              quietFor: Math.max(0, Math.round((now - (run.lastSoundAt ?? run.startedAt)) / 1000)),
+            }
+          : undefined,
       encoder: {
         running: !!this.run,
         fps: this.run?.fps,
@@ -357,7 +386,7 @@ export class Streamer {
       'pipe:1',
     ];
     const encoder = spawn(this.ffmpeg, args, { windowsHide: true });
-    const run: Run = { session, nextSeq: 0, silentAudio, encoder };
+    const run: Run = { session, nextSeq: 0, silentAudio, startedAt: Date.now(), encoder };
     this.run = run;
     this.log(
       `encoder started (${this.quality}${silentAudio ? ', no mic: silent audio' : ''}, recording ${session.slice(0, 8)})`,

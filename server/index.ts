@@ -181,8 +181,17 @@ app.post(
       return;
     }
     const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    // Loudest mic level (dBFS) in this piece, when the display measures it.
+    const levelHeader = req.header('x-stream-level');
+    const level = levelHeader ? Number(levelHeader) : NaN;
     const r = await streamer.acceptChunk(
-      { client, session, seq, hasAudio: req.header('x-stream-audio') !== '0' },
+      {
+        client,
+        session,
+        seq,
+        hasAudio: req.header('x-stream-audio') !== '0',
+        level: Number.isFinite(level) ? Math.max(-120, Math.min(0, level)) : undefined,
+      },
       body,
     );
     if (!r.ok) {

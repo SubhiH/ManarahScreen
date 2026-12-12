@@ -6,9 +6,11 @@ import {
   youtubeConnected,
   youtubeEndBroadcast,
   youtubeEndLeftover,
+  youtubeHealth,
   youtubeStartBroadcast,
   youtubeStatus,
   youtubeUpdateTitle,
+  type YoutubeHealth,
 } from './youtube';
 
 /**
@@ -27,6 +29,8 @@ const APPLIED_KEY = 'stream-schedule:applied-edge';
 const TICK_MS = 5_000;
 /** A display that checked in this recently counts as open. */
 const DISPLAY_SEEN_MS = 10_000;
+/** How often to ask YouTube how the stream looks while it's live (2 quota units each). */
+const HEALTH_MS = 20_000;
 
 /** Bumped by every Go live / Stop, so a slow YouTube answer for an old stream is dropped. */
 let generation = 0;
@@ -36,13 +40,24 @@ let scheduleNote: string | undefined;
 let localDisplaySeen = 0;
 let remoteDisplay: { ip: string; at: number } | null = null;
 
+/** YouTube's own view of the current broadcast, refreshed while we're sending to it. */
+type HealthReport = YoutubeHealth & {
+  /** Couldn't ask YouTube (quota, network). */
+  error?: string;
+  checkedAt: number;
+  /** When YouTube first reported the broadcast as not yet on air, while we were sending. */
+  startingSince?: number;
+};
+let health: HealthReport | null = null;
+let healthBusy = false;
+
 export type StreamOverview = StreamStatus & {
   title: string;
   subtitle: string;
   /** Display tabs: whether the one on the display PC is open, and any other one seen. */
   displayOpen: boolean;
   otherDisplay?: string;
-  youtube: ReturnType<typeof youtubeStatus> & { note?: string };
+  youtube: ReturnType<typeof youtubeStatus> & { note?: string; health?: HealthReport };
   schedule: ReturnType<typeof streamScheduleInfo> & { note?: string };
 };
 
@@ -112,6 +127,7 @@ export function stopStream(from: 'admin' | 'schedule') {
 function endBroadcast() {
   const id = broadcastId;
   broadcastId = null;
+  health = null;
   if (id) {
     youtubeEndBroadcast(id).catch((e) => console.warn(`[stream] could not end the YouTube broadcast: ${e.message}`));
   }
@@ -127,6 +143,40 @@ export async function setStreamTitle(title: string, subtitle: string): Promise<s
     return undefined;
   } catch (e) {
     return `Saved, but the YouTube title didn't change: ${e instanceof Error ? e.message : e}`;
+  }
+}
+
+/**
+ * While we're sending to a broadcast we created, asks YouTube every 20s
+ * whether it's on air and how the video arrives — the check that viewers
+ * actually see it, beyond YouTube accepting the connection.
+ */
+async function checkYoutubeHealth() {
+  const id = broadcastId;
+  const sending = streamer.status().destinations.some((d) => d.id === 'youtube' && d.state === 'live');
+  if (!id || !sending) {
+    health = null;
+    return;
+  }
+  if (healthBusy || (health && Date.now() - health.checkedAt < HEALTH_MS)) return;
+  healthBusy = true;
+  const gen = generation;
+  try {
+    let report: HealthReport;
+    try {
+      report = { ...(await youtubeHealth(id)), checkedAt: Date.now() };
+    } catch (e) {
+      report = { error: e instanceof Error ? e.message : String(e), checkedAt: Date.now() };
+    }
+    if (gen !== generation || broadcastId !== id) return;
+    const starting = ['created', 'ready', 'testStarting', 'testing', 'liveStarting'].includes(report.broadcast ?? '');
+    report.startingSince = starting ? (health?.startingSince ?? report.checkedAt) : undefined;
+    if (report.broadcast !== health?.broadcast && report.broadcast) {
+      console.log(`[stream] YouTube says the broadcast is ${report.broadcast} (signal: ${report.signal ?? '?'})`);
+    }
+    health = report;
+  } finally {
+    healthBusy = false;
   }
 }
 
@@ -146,7 +196,7 @@ export function streamOverview(): StreamOverview {
     subtitle: s.streamSubtitle,
     displayOpen: now - localDisplaySeen < DISPLAY_SEEN_MS,
     otherDisplay: remoteDisplay && now - remoteDisplay.at < DISPLAY_SEEN_MS ? remoteDisplay.ip : undefined,
-    youtube: { ...youtubeStatus(), note: youtubeNote },
+    youtube: { ...youtubeStatus(), note: youtubeNote, health: health ?? undefined },
     schedule: { ...streamScheduleInfo(s, DateTime.now().setZone(s.timezone)), note: scheduleNote },
   };
 }
@@ -221,6 +271,7 @@ export function startStreamControl() {
     } catch (e) {
       console.error('[stream-schedule] tick failed', e);
     }
+    void checkYoutubeHealth();
   };
   tick();
   timer = setInterval(tick, TICK_MS);

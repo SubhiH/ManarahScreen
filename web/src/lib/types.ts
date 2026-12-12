@@ -146,6 +146,8 @@ export type StreamStatus = {
   lastChunkAgo: number | null;
   sourceError?: string;
   silentAudio: boolean;
+  /** The mic: loudest level in the last second (dBFS) and seconds it has been quiet. */
+  sound?: { level: number; quietFor: number };
   encoder: { running: boolean; fps?: number; speed?: string; error?: string };
   destinations: StreamDestinationStatus[];
   ffmpeg: string;
@@ -153,7 +155,22 @@ export type StreamStatus = {
   subtitle: string;
   displayOpen: boolean;
   otherDisplay?: string;
-  youtube: { connected: boolean; channelTitle?: string; connectedAt?: number; problem?: string; note?: string };
+  youtube: {
+    connected: boolean;
+    channelTitle?: string;
+    connectedAt?: number;
+    problem?: string;
+    note?: string;
+    /** YouTube's own view of the broadcast, while we're sending to it. */
+    health?: {
+      broadcast?: string;
+      signal?: string;
+      issue?: string;
+      error?: string;
+      checkedAt: number;
+      startingSince?: number;
+    };
+  };
   schedule: {
     current?: { title: string; end: number };
     next?: { title: string; start: number };

@@ -250,6 +250,35 @@ export async function youtubeUpdateTitle(id: string, title: string) {
   });
 }
 
+export type YoutubeHealth = {
+  /** The broadcast on YouTube: created, ready, testing, liveStarting, live, complete, revoked. */
+  broadcast?: string;
+  /** How YouTube rates the video it receives: good, ok, bad or noData. */
+  signal?: string;
+  /** YouTube's most serious complaint about the video (bitrate, resolution…), if any. */
+  issue?: string;
+};
+
+/**
+ * Asks YouTube itself how the stream looks: whether the broadcast is on air
+ * and whether the video is arriving well. Two API calls (2 quota units).
+ */
+export async function youtubeHealth(broadcastId: string): Promise<YoutubeHealth> {
+  const streamId = cacheRead<{ id: string } | null>(LIVE_STREAM_KEY)?.value?.id;
+  type Issue = { severity?: string; reason?: string; description?: string };
+  type StreamItem = { status?: { healthStatus?: { status?: string; configurationIssues?: Issue[] } } };
+  const [broadcast, stream] = await Promise.all([
+    broadcastLifeCycle(broadcastId),
+    streamId
+      ? call<{ items?: StreamItem[] }>('GET', 'liveStreams', { part: 'status', id: streamId })
+      : Promise.resolve(undefined),
+  ]);
+  const health = stream?.items?.[0]?.status?.healthStatus;
+  const issues = health?.configurationIssues ?? [];
+  const worst = issues.find((i) => i.severity === 'error') ?? issues.find((i) => i.severity === 'warning');
+  return { broadcast, signal: health?.status, issue: worst ? (worst.description ?? worst.reason) : undefined };
+}
+
 /** YouTube allows up to 100 characters and no angle brackets. */
 export function youtubeTitle(title: string): string {
   return title.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 100) || 'Live';
