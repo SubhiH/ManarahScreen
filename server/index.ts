@@ -36,9 +36,10 @@ import { getLastSync, runSync, scheduleDailySync } from './sync';
 import {
   rebaselineLiveSchedule,
   sanitizeLiveSchedule,
-  startLiveScheduler,
-  tickLiveSchedule,
-} from './live-schedule';
+  startLiveSwitch,
+  tickLiveSwitch,
+} from './live-switch';
+import { recordSound, SOUND_STATUSES, SoundStatus, soundDisplays } from './sound';
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -84,6 +85,29 @@ app.put('/api/settings/cosmetic', (req, res) => {
   }
   saveSettings(patch);
   res.json(patch);
+});
+
+// The display reports what its microphone hears (LAN-trusted, like the cosmetic settings).
+app.post('/api/live/sound', (req, res) => {
+  const { client, status, message, level, soundFor, silentFor } = req.body ?? {};
+  if (typeof client !== 'string' || !client || client.length > 64) {
+    res.status(400).json({ error: 'client must be a short string' });
+    return;
+  }
+  if (!SOUND_STATUSES.includes(status)) {
+    res.status(400).json({ error: `status must be one of: ${SOUND_STATUSES.join(', ')}` });
+    return;
+  }
+  const seconds = (v: unknown) => (Number.isFinite(v) && (v as number) >= 0 ? (v as number) : undefined);
+  recordSound(client, {
+    status: status as SoundStatus,
+    message: typeof message === 'string' ? message.slice(0, 300) : undefined,
+    level: Number.isFinite(level) ? Math.max(-120, Math.min(0, level)) : undefined,
+    soundFor: seconds(soundFor),
+    silentFor: seconds(silentFor),
+  });
+  tickLiveSwitch(); // react now rather than at the next tick
+  res.json({ ok: true });
 });
 
 app.get('/api/prayer-times/today', (_req, res) => {
@@ -317,7 +341,26 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
       return;
     }
   }
-  // Setting liveMode here counts as a button press; only the scheduler marks it 'schedule'.
+  const ranges: [keyof SettingsShape, number, number][] = [
+    ['smartSwitchSoundSeconds', 5, 1800],
+    ['smartSwitchSilenceSeconds', 10, 3600],
+    ['smartSwitchThresholdDb', -90, 0],
+  ];
+  for (const [key, min, max] of ranges) {
+    if (body[key] === undefined) continue;
+    const n = Number(body[key]);
+    if (!Number.isFinite(n) || n < min || n > max) {
+      res.status(400).json({ error: `${key} must be from ${min} to ${max}` });
+      return;
+    }
+    (body as Record<string, unknown>)[key] = Math.round(n);
+  }
+  if (body.smartSwitchEnabled !== undefined && typeof body.smartSwitchEnabled !== 'boolean') {
+    res.status(400).json({ error: 'smartSwitchEnabled must be a boolean' });
+    return;
+  }
+  // Setting liveMode here counts as a button press; only the automations mark it otherwise.
+  delete (body as Record<string, unknown>).liveModeChangedAt;
   if (body.liveMode !== undefined) body.liveModeSource = 'manual';
   else delete (body as Record<string, unknown>).liveModeSource;
   const next = saveSettings(body);
@@ -328,7 +371,7 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     body.timezone !== undefined
   ) {
     rebaselineLiveSchedule();
-    tickLiveSchedule();
+    tickLiveSwitch();
   }
   const { adminPinHash, ...safe } = next;
   res.json(safe);
@@ -394,6 +437,15 @@ app.get('/api/admin/debug/iqama-raw', requireAdmin, async (_req, res) => {
   } catch (e) {
     res.status(500).json({ ok: false, error: e instanceof Error ? e.message : String(e) });
   }
+});
+
+app.get('/api/admin/smart-switch', requireAdmin, (_req, res) => {
+  const s = getSettings();
+  res.json({
+    displays: soundDisplays(),
+    liveMode: s.liveMode,
+    liveModeSource: s.liveModeSource,
+  });
 });
 
 app.post('/api/admin/sync', requireAdmin, async (_req, res) => {
@@ -480,7 +532,7 @@ if (WEB_DIST) {
 app.listen(PORT, () => {
   console.log(`[manarah-screen] listening on http://localhost:${PORT}`);
   scheduleDailySync();
-  startLiveScheduler();
+  startLiveSwitch();
   const settings = getSettings();
   const hasConfiguredSource =
     ((settings.prayerTimesSource === 'masjidal' || settings.slidesSource === 'masjidal') &&

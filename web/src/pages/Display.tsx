@@ -6,6 +6,7 @@ import { api } from '@/lib/api';
 import { resolveAdhkar, resolveAdhkarTitle } from '@/lib/adhkar';
 import { duaPreviewSlides } from '@/lib/duaPreview';
 import { useNow } from '@/hooks/useNow';
+import { useSoundMeter } from '@/hooks/useSoundMeter';
 import { fmtTimeShort, parseTodayHm } from '@/lib/time';
 import {
   findCurrentPrayer,
@@ -43,6 +44,11 @@ export default function Display() {
 
   const tz = settingsQ.data?.timezone ?? 'America/New_York';
   const now = useNow(tz, 1000);
+  // Listens the whole time the smart switch is on, whatever is on screen.
+  useSoundMeter(
+    !!settingsQ.data?.smartSwitchEnabled,
+    settingsQ.data?.smartSwitchThresholdDb ?? -50,
+  );
 
   const rows = useMemo(
     () => rowsFromPayload(prayerQ.data ?? undefined),

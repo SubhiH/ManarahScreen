@@ -1,20 +1,28 @@
 import { DateTime } from 'luxon';
-import { cacheRead, cacheWrite, getSettings, LiveSlot, saveSettings } from './db';
+import { cacheRead, cacheWrite, getSettings, LiveSlot, saveSettings, SettingsShape } from './db';
+import { soundNow } from './sound';
 
 /**
- * Weekly live-feed schedule.
+ * Decides when the slide area shows the live feed, by "pressing the
+ * Live/Slides button" for the operator. Two automations, in priority order:
  *
- * The schedule "presses the Live/Slides button" for the operator: at the start
- * of each slot it turns `liveMode` on, at the end it turns it off. Between
- * those two moments the button works as usual, so an operator can switch back
- * to slides mid-slot and it stays that way until the next edge.
+ * 1. The weekly schedule. At the start of each slot it turns `liveMode` on, at
+ *    the end it turns it off. Inside a slot nothing else switches automatically;
+ *    the button still works, so an operator can switch back to slides mid-slot
+ *    and it stays that way until the next edge. The last edge applied is
+ *    persisted, which makes this restart-safe: a server that comes back up
+ *    mid-slot goes live, and one that was down across the end of a slot
+ *    switches back to slides as soon as it starts.
  *
- * The last edge applied is persisted, which makes this restart-safe: a server
- * that comes back up mid-slot goes live, and one that was down across the end
- * of a slot switches back to slides as soon as it starts.
+ * 2. The smart switch, outside slots: X seconds of sound on the mic turns the
+ *    feed on, Y seconds of silence turns it off. Both timers count from the
+ *    later of the sound/silence starting and the last switch of any kind, so
+ *    pressing the button never turns the smart switch off — it just restarts
+ *    its clocks. If a slot ends while the mic is still in use, the smart switch
+ *    takes over and keeps the feed up rather than flashing the slides.
  *
  * Whether the camera actually has a picture is only knowable in the browser,
- * so the display falls back to slides on its own while a scheduled feed is
+ * so the display falls back to slides on its own while an automatic feed is
  * unavailable (see `liveModeSource`).
  */
 
@@ -86,8 +94,7 @@ function latestEdge(slots: LiveSlot[], now: DateTime): Edge | null {
   return best;
 }
 
-function currentEdge(): Edge | null {
-  const s = getSettings();
+function currentEdge(s: SettingsShape): Edge | null {
   if (!s.liveScheduleEnabled || !s.liveSchedule.length) return null;
   return latestEdge(s.liveSchedule, DateTime.now().setZone(s.timezone));
 }
@@ -99,31 +106,66 @@ function currentEdge(): Edge | null {
  * during a slot (or starting up inside one) goes live right away.
  */
 export function rebaselineLiveSchedule() {
-  const edge = currentEdge();
+  const edge = currentEdge(getSettings());
   if (edge && !edge.live) cacheWrite(APPLIED_KEY, edge.id);
 }
 
-export function tickLiveSchedule() {
-  const edge = currentEdge();
-  if (!edge) return;
-  if (cacheRead<string>(APPLIED_KEY)?.value === edge.id) return;
-  saveSettings({ liveMode: edge.live, liveModeSource: 'schedule' });
-  cacheWrite(APPLIED_KEY, edge.id);
-  console.log(
-    `[live-schedule] ${edge.at.toFormat('ccc HH:mm')} — ${edge.live ? 'slot started, live feed on' : 'slot ended, back to slides'}`,
-  );
+/** Seconds since the feed last switched, which caps both smart-switch timers. */
+function secondsSinceSwitch(s: SettingsShape): number {
+  return (Date.now() - s.liveModeChangedAt) / 1000;
+}
+
+/** One step of the smart switch, for use outside schedule slots. */
+function tickSmartSwitch(s: SettingsShape) {
+  if (!s.smartSwitchEnabled) return;
+  const sound = soundNow();
+  if (!sound) return; // no display is listening: don't guess
+  const since = secondsSinceSwitch(s);
+  if (!s.liveMode && Math.min(sound.soundFor, since) >= s.smartSwitchSoundSeconds) {
+    saveSettings({ liveMode: true, liveModeSource: 'smart' });
+    console.log(`[smart-switch] ${Math.round(sound.soundFor)}s of sound — live feed on`);
+  } else if (s.liveMode && Math.min(sound.silentFor, since) >= s.smartSwitchSilenceSeconds) {
+    saveSettings({ liveMode: false, liveModeSource: 'smart' });
+    console.log(`[smart-switch] ${Math.round(sound.silentFor)}s of silence — back to slides`);
+  }
+}
+
+export function tickLiveSwitch() {
+  const s = getSettings();
+  const edge = currentEdge(s);
+
+  if (edge && cacheRead<string>(APPLIED_KEY)?.value !== edge.id) {
+    cacheWrite(APPLIED_KEY, edge.id);
+    const when = edge.at.toFormat('ccc HH:mm');
+    // The talk ran past the slot: let the smart switch carry on instead of
+    // flashing the slides until it switches back.
+    if (!edge.live && s.liveMode && s.smartSwitchEnabled && (soundNow()?.soundFor ?? 0) > 0) {
+      saveSettings({ liveModeSource: 'smart' });
+      console.log(`[live-schedule] ${when} — slot ended mid-talk, smart switch takes over`);
+      return;
+    }
+    saveSettings({ liveMode: edge.live, liveModeSource: 'schedule' });
+    console.log(
+      `[live-schedule] ${when} — ${edge.live ? 'slot started, live feed on' : 'slot ended, back to slides'}`,
+    );
+    return;
+  }
+
+  // Inside a slot the schedule is in charge.
+  if (edge?.live) return;
+  tickSmartSwitch(s);
 }
 
 let timer: NodeJS.Timeout | null = null;
 
-export function startLiveScheduler() {
+export function startLiveSwitch() {
   if (timer) return;
   if (!cacheRead<string>(APPLIED_KEY)) rebaselineLiveSchedule();
   const tick = () => {
     try {
-      tickLiveSchedule();
+      tickLiveSwitch();
     } catch (e) {
-      console.error('[live-schedule] tick failed', e);
+      console.error('[live-switch] tick failed', e);
     }
   };
   tick();

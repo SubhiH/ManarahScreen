@@ -44,10 +44,15 @@ export type PublicSettings = {
   fontScaleJumuah: number;
   fontScaleNextPrayer: number;
   liveMode: boolean;
-  /** 'schedule' when the weekly live schedule switched liveMode last. */
-  liveModeSource: 'manual' | 'schedule';
+  /** Who switched liveMode last: the button, the weekly schedule, or the smart switch. */
+  liveModeSource: 'manual' | 'schedule' | 'smart';
+  liveModeChangedAt: number;
   liveScheduleEnabled: boolean;
   liveSchedule: LiveSlot[];
+  smartSwitchEnabled: boolean;
+  smartSwitchSoundSeconds: number;
+  smartSwitchSilenceSeconds: number;
+  smartSwitchThresholdDb: number;
   masjidalConfigured: boolean;
   liveCameraLabel: string;
 };

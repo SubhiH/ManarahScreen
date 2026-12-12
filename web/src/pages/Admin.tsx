@@ -527,6 +527,7 @@ function LayoutTab({ s, save }: { s: SettingsState; save: SaveFn }) {
         </Field>
       </Card>
       <LiveScheduleCard s={s} save={save} />
+      <SmartSwitchCard s={s} save={save} />
     </>
   );
 }
@@ -664,6 +665,136 @@ function LiveScheduleCard({ s, save }: { s: SettingsState; save: SaveFn }) {
           Save schedule
         </button>
       </div>
+    </Card>
+  );
+}
+
+function fmtDuration(seconds: number): string {
+  const total = Math.round(seconds);
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const r = total % 60;
+  return r ? `${m} min ${r}s` : `${m} min`;
+}
+
+/** Level bar range, dBFS. */
+const METER_FLOOR_DB = -80;
+
+function SmartSwitchCard({ s, save }: { s: SettingsState; save: SaveFn }) {
+  const statusQ = useQuery({
+    queryKey: ['admin-smart-switch'],
+    queryFn: () => api.adminSmartSwitch(),
+    refetchInterval: 2_000,
+    enabled: s.smartSwitchEnabled,
+  });
+  const displays = statusQ.data?.displays ?? [];
+  const pct = (db: number) =>
+    `${Math.max(0, Math.min(100, ((db - METER_FLOOR_DB) / -METER_FLOOR_DB) * 100))}%`;
+
+  return (
+    <Card title="Smart switch">
+      <Field
+        label="Switch to the live feed when the mic is in use"
+        hint="While this is on, the display listens to its audio input (the imam's mic) the whole time. Only the loudness is measured, on the display PC — nothing is recorded or sent anywhere. During a schedule slot the schedule decides; outside the slots the smart switch does. Pressing the Live button doesn't turn it off, it just restarts its timers."
+      >
+        <Toggle value={s.smartSwitchEnabled} onChange={(v) => save({ smartSwitchEnabled: v })} />
+      </Field>
+      <Field
+        label={`Switch to live after ${fmtDuration(s.smartSwitchSoundSeconds)} of sound`}
+        hint="Pauses shorter than 10 seconds still count as talking."
+      >
+        <input
+          type="range"
+          min={10}
+          max={600}
+          step={10}
+          value={s.smartSwitchSoundSeconds}
+          onChange={(e) => save({ smartSwitchSoundSeconds: Number(e.target.value) })}
+        />
+      </Field>
+      <Field label={`Back to the slides after ${fmtDuration(s.smartSwitchSilenceSeconds)} of silence`}>
+        <input
+          type="range"
+          min={30}
+          max={1800}
+          step={30}
+          value={s.smartSwitchSilenceSeconds}
+          onChange={(e) => save({ smartSwitchSilenceSeconds: Number(e.target.value) })}
+        />
+      </Field>
+      <Field
+        label={`Counts as sound from ${s.smartSwitchThresholdDb} dB`}
+        hint="Set it between the level shown below while the mic is off and while someone is talking."
+      >
+        <input
+          type="range"
+          min={-80}
+          max={-10}
+          step={1}
+          value={s.smartSwitchThresholdDb}
+          onChange={(e) => save({ smartSwitchThresholdDb: Number(e.target.value) })}
+        />
+      </Field>
+
+      {s.smartSwitchEnabled && (
+        <div className="flex flex-col gap-3 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
+          <span className="font-medium text-theme-text-dim">What the display hears</span>
+          {displays.length === 0 && (
+            <span className="text-theme-text-dim/70">
+              No display is listening yet. Open the display page — it starts listening within a few
+              seconds.
+            </span>
+          )}
+          {displays.map((d) => (
+            <div key={d.id} className="flex flex-col gap-1.5">
+              {d.status === 'listening' && d.level !== undefined ? (
+                <>
+                  <div className="relative h-2 overflow-hidden rounded-full bg-theme-border/10">
+                    <div
+                      className={cn(
+                        'h-full rounded-full transition-[width] duration-300',
+                        d.level >= s.smartSwitchThresholdDb ? 'bg-theme-accent' : 'bg-theme-text-dim/40',
+                      )}
+                      style={{ width: pct(d.level) }}
+                    />
+                    <div
+                      className="absolute inset-y-0 w-0.5 bg-theme-text"
+                      style={{ left: pct(s.smartSwitchThresholdDb) }}
+                      title="Threshold"
+                    />
+                  </div>
+                  <span className="tabular-nums text-theme-text/90">
+                    {d.level} dB ·{' '}
+                    {d.soundFor
+                      ? `sound for ${fmtDuration(d.soundFor)}`
+                      : `silent for ${fmtDuration(d.silentFor ?? 0)}`}
+                    {d.ageSeconds > 10 && (
+                      <span className="text-red-400"> · no report for {d.ageSeconds}s</span>
+                    )}
+                  </span>
+                </>
+              ) : (
+                <span className="text-red-400">
+                  {d.status === 'needs-permission'
+                    ? 'Waiting for microphone permission — allow it in Chrome on the display PC.'
+                    : d.message ?? 'Not listening.'}
+                </span>
+              )}
+            </div>
+          ))}
+          {statusQ.data && (
+            <span className="text-xs text-theme-text-dim/70">
+              Feed is {statusQ.data.liveMode ? 'live' : 'on slides'} (last switched by{' '}
+              {statusQ.data.liveModeSource === 'manual'
+                ? 'the button'
+                : statusQ.data.liveModeSource === 'schedule'
+                  ? 'the schedule'
+                  : 'the smart switch'}
+              ).
+            </span>
+          )}
+        </div>
+      )}
     </Card>
   );
 }

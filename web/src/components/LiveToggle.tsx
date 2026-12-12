@@ -7,13 +7,13 @@ import type { FeedState } from './LiveStream';
 type Props = {
   /** Whether the area is currently showing the feed (not just whether live mode is on). */
   showingLive: boolean;
-  /** Live mode was turned on by the weekly schedule. */
-  scheduled: boolean;
-  /** Says why a scheduled feed is still waiting behind the slides. */
+  /** Live mode was turned on by the weekly schedule or the smart switch. */
+  automatic: boolean;
+  /** Says why an automatic feed is still waiting behind the slides. */
   feed: FeedState;
 };
 
-/** Short label + tooltip detail for a scheduled feed that isn't showing yet. */
+/** Short label + tooltip detail for an automatic feed that isn't showing yet. */
 function waitingReason(feed: FeedState): { text: string; detail: string } {
   switch (feed.kind) {
     case 'needs-permission':
@@ -33,7 +33,7 @@ function waitingReason(feed: FeedState): { text: string; detail: string } {
   }
 }
 
-export default function LiveToggle({ showingLive, scheduled, feed }: Props) {
+export default function LiveToggle({ showingLive, automatic, feed }: Props) {
   const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const onClick = () => {
@@ -45,15 +45,15 @@ export default function LiveToggle({ showingLive, scheduled, feed }: Props) {
       .finally(() => setBusy(false));
   };
   const Icon = showingLive ? Images : Radio;
-  // Scheduled but still on slides = no picture yet; a click shows the camera regardless.
-  const waiting = scheduled && !showingLive ? waitingReason(feed) : null;
+  // Automatic but still on slides = no picture yet; a click shows the camera regardless.
+  const waiting = automatic && !showingLive ? waitingReason(feed) : null;
   const label = showingLive
     ? 'Show slides'
     : waiting
       ? `${waiting.detail} Click to show the camera anyway.`
       : 'Show live feed';
   const text = showingLive
-    ? scheduled
+    ? automatic
       ? 'Live · auto'
       : 'Live'
     : waiting

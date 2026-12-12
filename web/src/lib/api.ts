@@ -91,6 +91,20 @@ export const api = {
         dua: string;
       } | null;
     }>('/api/admin/sync'),
+  adminSmartSwitch: () =>
+    j<{
+      displays: {
+        id: string;
+        status: 'listening' | 'needs-permission' | 'suspended' | 'error';
+        message?: string;
+        level?: number;
+        soundFor?: number;
+        silentFor?: number;
+        ageSeconds: number;
+      }[];
+      liveMode: boolean;
+      liveModeSource: 'manual' | 'schedule' | 'smart';
+    }>('/api/admin/smart-switch'),
   adminSlides: () => j<{ slides: UnifiedSlide[] }>('/api/admin/slides'),
   adminUpdateSlide: (
     id: string,

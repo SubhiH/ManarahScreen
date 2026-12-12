@@ -96,9 +96,14 @@ export type SettingsShape = {
   fontScaleJumuah: number;
   fontScaleNextPrayer: number;
   liveMode: boolean;                // when true, slide area shows live camera feed
-  liveModeSource: 'manual' | 'schedule'; // who set liveMode last
+  liveModeSource: 'manual' | 'schedule' | 'smart'; // who set liveMode last
+  liveModeChangedAt: number;        // ms epoch of the last actual liveMode change (set by saveSettings)
   liveScheduleEnabled: boolean;     // switch liveMode on/off at the liveSchedule edges
   liveSchedule: LiveSlot[];         // default: the two Jumu'ah slots on Friday
+  smartSwitchEnabled: boolean;      // listen to the mic and switch on sound / back on silence
+  smartSwitchSoundSeconds: number;  // this long of sound -> live (default 120)
+  smartSwitchSilenceSeconds: number; // this long of silence -> slides (default 300)
+  smartSwitchThresholdDb: number;   // level (dBFS) that counts as sound (default -50)
 };
 
 export const DEFAULT_SETTINGS: SettingsShape = {
@@ -137,11 +142,16 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   fontScaleNextPrayer: 1,
   liveMode: false,
   liveModeSource: 'manual',
+  liveModeChangedAt: 0,
   liveScheduleEnabled: true,
   liveSchedule: [
     { day: 5, start: '12:15', end: '13:00' },
     { day: 5, start: '13:15', end: '14:00' },
   ],
+  smartSwitchEnabled: false,
+  smartSwitchSoundSeconds: 120,
+  smartSwitchSilenceSeconds: 300,
+  smartSwitchThresholdDb: -50,
 };
 
 const getStmt = db.prepare('SELECT value FROM settings WHERE key = ?');
@@ -160,7 +170,12 @@ export function getSettings(): SettingsShape {
 }
 
 export function saveSettings(patch: Partial<SettingsShape>): SettingsShape {
-  const next = { ...getSettings(), ...patch };
+  const current = getSettings();
+  const next = { ...current, ...patch };
+  // The smart switch times its rules from the last real switch, whoever made it.
+  if (patch.liveMode !== undefined && patch.liveMode !== current.liveMode) {
+    next.liveModeChangedAt = Date.now();
+  }
   setStmt.run('all', JSON.stringify(next));
   return next;
 }

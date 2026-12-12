@@ -18,17 +18,17 @@ import type { DisplayProps } from '@/layouts/types';
  * prayer times either way, and a `sidebar-inline` Duha counter is unaffected
  * since it lives outside this area.
  *
- * When the weekly schedule turned live mode on, nobody is standing at the
- * screen to notice a dead camera, so the feed only takes over once it has a
- * real picture; until then (and whenever the picture drops out) the slides
+ * When the weekly schedule or the smart switch turned live mode on, nobody is
+ * standing at the screen to notice a dead camera, so the feed only takes over
+ * once it has a real picture; until then (and whenever the picture drops out) the slides
  * stay up, with the camera kept open underneath so it can step in. A live
  * mode the operator turned on by hand shows the feed as-is, errors included.
  */
 export default function SlideArea(p: DisplayProps) {
   const live = p.settings.liveMode;
-  const scheduled = live && p.settings.liveModeSource === 'schedule';
+  const automatic = live && p.settings.liveModeSource !== 'manual';
   const [feed, setFeed] = useState<FeedState>({ kind: 'starting' });
-  const showLive = live && (!scheduled || feed.kind === 'live');
+  const showLive = live && (!automatic || feed.kind === 'live');
   const sunrisePosition = p.settings.sunriseCounterPosition;
 
   return (
@@ -57,7 +57,7 @@ export default function SlideArea(p: DisplayProps) {
       )}
 
       {/* Last, and above the overlays, so the operator can always switch back. */}
-      <LiveToggle showingLive={showLive} scheduled={scheduled} feed={feed} />
+      <LiveToggle showingLive={showLive} automatic={automatic} feed={feed} />
     </>
   );
 }
