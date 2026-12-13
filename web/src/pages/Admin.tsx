@@ -9,13 +9,24 @@ import {
   DHIKR_PALETTES,
 } from '@/lib/dhikrPalettes';
 import { DateTime } from 'luxon';
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Minus, Plus, RotateCcw } from 'lucide-react';
 import {
+  DEFAULT_PLACES,
   drawStreamOverlay,
   loadOverlayFonts,
   loadOverlayLogo,
+  MAX_SCALE,
+  MIN_SCALE,
+  qrModules,
+  qrTarget,
+  type OverlayBox,
+  type OverlayBoxes,
+  type OverlayItem,
+  type OverlayLogo,
 } from '@/lib/streamOverlay';
 import type {
   LiveSlot,
+  OverlayPlace,
   PostPrayerDhikr,
   StreamDestinationStatus,
   StreamOverlay,
@@ -752,8 +763,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
 
   return (
     <>
-      <GoLiveCard s={s} st={st} />
-      <StreamPictureCard s={s} save={save} st={st} />
+      <StreamStudio s={s} st={st} />
       <StreamScheduleCard s={s} save={save} />
       <h3 className="mb-3 mt-8 text-sm font-semibold uppercase tracking-wide text-theme-text-dim">Setup</h3>
       <YoutubeCard s={s} save={save} st={st} />
@@ -818,7 +828,8 @@ function fmtWhen(ms: number, tz: string, withDay = true) {
   return DateTime.fromMillis(ms, { zone: tz }).toFormat(withDay ? 'ccc d LLL · h:mm a' : 'h:mm a');
 }
 
-function GoLiveCard({ s, st }: { s: SettingsState; st?: StreamStatus }) {
+/** Go live / Stop, what the schedule does next, and whether everything is ready (or, while live, working). */
+function GoLivePanel({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const qc = useQueryClient();
   const [actionError, setActionError] = useState<string>();
   const done = (next: StreamStatus) => qc.setQueryData(['admin-stream'], next);
@@ -842,54 +853,45 @@ function GoLiveCard({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const sched = st?.schedule;
 
   return (
-    <Card title="Go live">
-      <div className="text-sm text-theme-text-dim">
-        Streams the display's camera and microphone to YouTube and your Facebook Page, straight from the display PC,
-        with the title and logo on the video. The display page must be open on that PC (http://localhost:4000/).
-      </div>
-
-      <StreamTitleEditor serverTitle={st?.title ?? s.streamTitle} serverSubtitle={st?.subtitle ?? s.streamSubtitle} on={on} />
-
-      <div className="flex flex-wrap items-center gap-3">
-        {on ? (
-          <button
-            type="button"
-            onClick={() => stopM.mutate()}
-            disabled={stopM.isPending}
-            className="rounded-md bg-red-600 px-5 py-2.5 font-semibold text-white hover:brightness-110 disabled:opacity-50"
-          >
-            {stopM.isPending ? 'Stopping…' : '■ Stop stream'}
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => startM.mutate()}
-            disabled={startM.isPending || !ready}
-            className="rounded-md bg-theme-accent px-5 py-2.5 font-semibold text-theme-accent-contrast hover:brightness-110 disabled:opacity-40"
-          >
-            {startM.isPending ? 'Starting…' : '● Go live'}
-          </button>
-        )}
-        {!ready && !on && (
-          <span className="text-sm text-theme-text-dim">
-            Connect YouTube or the Facebook Page (or add a stream key) below first.
-          </span>
-        )}
-        {actionError && <span className="text-sm text-red-400">{actionError}</span>}
-      </div>
+    <div className="flex flex-col gap-3">
+      {on ? (
+        <button
+          type="button"
+          onClick={() => stopM.mutate()}
+          disabled={stopM.isPending}
+          className="w-full rounded-md bg-red-600 px-5 py-3 text-base font-semibold text-white hover:brightness-110 disabled:opacity-50"
+        >
+          {stopM.isPending ? 'Stopping…' : '■ Stop stream'}
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => startM.mutate()}
+          disabled={startM.isPending || !ready}
+          className="w-full rounded-md bg-theme-accent px-5 py-3 text-base font-semibold text-theme-accent-contrast hover:brightness-110 disabled:opacity-40"
+        >
+          {startM.isPending ? 'Starting…' : '● Go live'}
+        </button>
+      )}
+      {!ready && !on && (
+        <span className="text-sm text-theme-text-dim">
+          Connect YouTube or the Facebook Page (or add a stream key) under Setup first.
+        </span>
+      )}
+      {actionError && <span className="text-sm text-red-400">{actionError}</span>}
 
       {s.streamScheduleEnabled && (sched?.current || sched?.next || sched?.note) && (
         <div className="flex flex-col gap-1 text-sm text-theme-text-dim">
           {sched.current && (
             <span>
-              Scheduled now{sched.current.title ? `: “${sched.current.title}”` : ''} — stops at{' '}
-              {fmtWhen(sched.current.end, s.timezone, false)}.
+              Scheduled now{sched.current.title ? `: “${sched.current.title}”` : ''} · stops at{' '}
+              {fmtWhen(sched.current.end, s.timezone, false)}
             </span>
           )}
           {sched.next && (
             <span>
-              Next scheduled: {fmtWhen(sched.next.start, s.timezone)}
-              {sched.next.title ? ` — “${sched.next.title}”` : ''}
+              Next: {fmtWhen(sched.next.start, s.timezone)}
+              {sched.next.title ? ` · “${sched.next.title}”` : ''}
             </span>
           )}
           {sched.note && <span className="text-red-400">{sched.note}</span>}
@@ -897,28 +899,27 @@ function GoLiveCard({ s, st }: { s: SettingsState; st?: StreamStatus }) {
       )}
 
       {st && (on ? <LiveChecks st={st} /> : <ReadyChecks s={s} st={st} />)}
-    </Card>
+    </div>
   );
 }
 
 const PRIVACY_TEXT = { public: 'Public', unlisted: 'Unlisted', private: 'Private' } as const;
 
-/** Before going live: is everything the stream needs in place? */
+/** Before going live: is everything the stream needs in place? (The preview shows the camera and the mic.) */
 function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
   const yt = st.youtube;
   const fb = st.facebook;
   return (
     <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
-      <span className="font-medium text-theme-text-dim">Ready to go live?</span>
       <StatusRow
         tone={st.displayOpen ? 'ok' : 'bad'}
         label="Display PC"
         text={
           st.displayOpen
-            ? 'The display page is open on the display PC.'
+            ? 'Display page open'
             : st.otherDisplay
-              ? `The display page isn't open on the display PC itself (only one at ${st.otherDisplay}). Open http://localhost:4000/ on the display PC.`
-              : "The display page isn't open on the display PC. Open http://localhost:4000/ there."
+              ? `Open only on another computer (${st.otherDisplay}). Open http://localhost:4000/ on the display PC.`
+              : 'Not open. Open http://localhost:4000/ on the display PC.'
         }
       />
       {!s.streamYoutubeEnabled ? (
@@ -927,58 +928,41 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
         <StatusRow
           tone="ok"
           label="YouTube"
-          text={`Linked to “${yt.channelTitle ?? 'your channel'}” · new streams are ${PRIVACY_TEXT[s.streamYoutubePrivacy]}`}
+          text={`“${yt.channelTitle ?? 'your channel'}” · ${PRIVACY_TEXT[s.streamYoutubePrivacy]}`}
         />
       ) : s.streamYoutubeKey ? (
         <StatusRow
           tone={yt.problem ? 'wait' : 'ok'}
           label="YouTube"
-          text={
-            yt.problem
-              ? `Stream key saved, but: ${yt.problem}`
-              : 'Stream key saved. The YouTube title comes from YouTube Studio (it reuses your last one); connect the account under Setup to set it from here.'
-          }
+          text={yt.problem ? `Stream key, but: ${yt.problem}` : 'Stream key (the title comes from YouTube Studio)'}
         />
       ) : (
-        <StatusRow tone="bad" label="YouTube" text={yt.problem ?? 'Not linked yet: connect the account below.'} />
+        <StatusRow tone="bad" label="YouTube" text={yt.problem ?? 'Not linked: see Setup below'} />
       )}
       {!s.streamFacebookEnabled ? (
         <StatusRow tone="off" label="Facebook" text="Off" />
       ) : fb.connected ? (
-        <StatusRow
-          tone="ok"
-          label="Facebook"
-          text={`Linked to the Page “${fb.pageName ?? 'your Page'}” · each stream goes live there by itself, with its title`}
-        />
+        <StatusRow tone="ok" label="Facebook" text={`Page “${fb.pageName ?? 'your Page'}”`} />
       ) : s.streamFacebookKey ? (
         <StatusRow
           tone={fb.problem ? 'wait' : 'ok'}
           label="Facebook"
           text={
             fb.problem
-              ? `Stream key saved, but: ${fb.problem}`
-              : 'Stream key saved. After going live, press Go live in Facebook Live Producer to publish it (or connect the Page under Setup so it publishes by itself).'
+              ? `Stream key, but: ${fb.problem}`
+              : 'Stream key (after going live, press Go live in Live Producer)'
           }
         />
       ) : (
-        <StatusRow tone="bad" label="Facebook" text={fb.problem ?? 'Not linked yet: connect the Page below.'} />
+        <StatusRow tone="bad" label="Facebook" text={fb.problem ?? 'Not linked: see Setup below'} />
       )}
-      <StatusRow
-        tone={!st.engine ? 'wait' : st.engine.ok ? 'ok' : 'bad'}
-        label="FFmpeg"
-        text={
-          !st.engine
-            ? 'Checking…'
-            : st.engine.ok
-              ? `Ready${st.engine.version ? ` (version ${st.engine.version})` : ''}. It turns the video into the stream.`
-              : st.engine.error ?? "FFmpeg can't run on the display PC."
-        }
-      />
-      <StatusRow
-        tone="off"
-        label="Camera & sound"
-        text="See the preview below: it shows the camera, the title and logo, and the mic's level before you go live."
-      />
+      {(!st.engine || !st.engine.ok) && (
+        <StatusRow
+          tone={st.engine ? 'bad' : 'wait'}
+          label="FFmpeg"
+          text={st.engine ? (st.engine.error ?? "FFmpeg can't run on the display PC.") : 'Checking…'}
+        />
+      )}
     </div>
   );
 }
@@ -1255,7 +1239,7 @@ function StatusRow({
                 : 'bg-amber-400',
         )}
       />
-      <span className="w-28 shrink-0 font-medium text-theme-text/90">{label}</span>
+      <span className="w-24 shrink-0 font-medium text-theme-text/90">{label}</span>
       <span className="flex flex-col text-theme-text-dim">
         <span>
           {text}
@@ -1278,10 +1262,13 @@ function StreamTitleEditor({
   serverTitle,
   serverSubtitle,
   on,
+  onDraft,
 }: {
   serverTitle: string;
   serverSubtitle: string;
   on: boolean;
+  /** What's typed, saved or not, so the preview can show it. */
+  onDraft?: (title: string, subtitle: string) => void;
 }) {
   const qc = useQueryClient();
   const [title, setTitle] = useState(serverTitle);
@@ -1295,6 +1282,10 @@ function StreamTitleEditor({
     setTitle(serverTitle);
     setSubtitle(serverSubtitle);
   }, [serverTitle, serverSubtitle]);
+
+  useEffect(() => {
+    onDraft?.(title, subtitle);
+  }, [title, subtitle]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const saveM = useMutation({
     mutationFn: () => api.adminStreamTitle(title, subtitle),
@@ -1310,35 +1301,45 @@ function StreamTitleEditor({
   const dirty = title !== serverTitle || subtitle !== serverSubtitle;
   const edit = (set: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => {
     editedRef.current = true;
+    setResult(undefined);
     set(e.target.value);
   };
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="grid gap-3 md:grid-cols-2">
-        <Field label="Title" hint="On the video's banner, and the title of the YouTube and Facebook videos.">
-          <input className={inputCls} dir="auto" value={title} maxLength={100} onChange={edit(setTitle)} />
-        </Field>
-        <Field label="Second line (optional)" hint="Under the title on the banner, e.g. the speaker.">
-          <input className={inputCls} dir="auto" value={subtitle} maxLength={120} onChange={edit(setSubtitle)} />
-        </Field>
-      </div>
-      <div className="flex flex-wrap items-center gap-3">
-        <button
-          type="button"
-          onClick={() => saveM.mutate()}
-          disabled={!dirty || !title.trim() || saveM.isPending}
-          className={btnPrimary}
-        >
-          {on ? 'Update on the stream' : 'Save title'}
-        </button>
-        {result && <span className={resultCls(result)}>{result}</span>}
-        {on && dirty && (
-          <span className="text-xs text-theme-text-dim/70">
-            Changes the banner within a few seconds, and the YouTube title when the account is connected.
-          </span>
-        )}
-      </div>
+      <Field label="Title" hint="On the banner, and the title of the YouTube and Facebook videos.">
+        <input className={inputCls} dir="auto" value={title} maxLength={100} onChange={edit(setTitle)} />
+      </Field>
+      <Field label="Second line (optional)">
+        <input
+          className={inputCls}
+          dir="auto"
+          value={subtitle}
+          maxLength={120}
+          placeholder="e.g. the speaker"
+          onChange={edit(setSubtitle)}
+        />
+      </Field>
+      {(dirty || result) && (
+        <div className="flex flex-wrap items-center gap-3">
+          {dirty && (
+            <button
+              type="button"
+              onClick={() => saveM.mutate()}
+              disabled={!title.trim() || saveM.isPending}
+              className={btnPrimary}
+            >
+              {on ? 'Update on the stream' : 'Save title'}
+            </button>
+          )}
+          {result && <span className={resultCls(result)}>{result}</span>}
+          {on && dirty && (
+            <span className="text-xs text-theme-text-dim/70">
+              The preview shows it now; viewers see it once you press Update.
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -1569,24 +1570,110 @@ function StreamScheduleCard({ s, save }: { s: SettingsState; save: SaveFn }) {
   );
 }
 
-/* ----- title banner + logo ----- */
+/* ----- the stream picture: preview, Go live, and what's drawn on the video ----- */
 
 const OVERLAY_COLORS = ['#d4af37', '#10b981', '#0ea5e9', '#8b5cf6', '#dc2626', '#ffffff'];
 
+/** The overlay settings changed from the picture controls (and by dragging on the preview). */
+type OverlayDraft = Pick<
+  SettingsState,
+  | 'streamOverlayTitle'
+  | 'streamOverlayStyle'
+  | 'streamOverlayColor'
+  | 'streamOverlayLogo'
+  | 'streamTitlePlace'
+  | 'streamLogoPlace'
+  | 'streamQrEnabled'
+  | 'streamQrUrl'
+  | 'streamQrText'
+  | 'streamQrPlace'
+>;
+type OverlayDraftApi = {
+  v: OverlayDraft;
+  /** Shows in the preview at once; saved after `delay` ms without another change. */
+  change: (patch: Partial<OverlayDraft>, delay?: number) => void;
+  error?: string;
+};
+
+const PLACE_KEY = { title: 'streamTitlePlace', logo: 'streamLogoPlace', qr: 'streamQrPlace' } as const;
+
 /**
- * The stream's picture: a live preview from the display PC (the camera with
- * the title banner and logo, exactly as it goes out) next to the controls for
- * the banner and logo, so a change can be checked straight away.
+ * Holds overlay changes until they're saved, so the preview follows every
+ * click and drag straight away while the server (and a running stream) gets
+ * one save once they pause.
  */
-function StreamPictureCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: StreamStatus }) {
+function useOverlayDraft(s: SettingsState): OverlayDraftApi {
   const qc = useQueryClient();
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const fileRef = useRef<HTMLInputElement | null>(null);
-  const [color, setColor] = useState(s.streamOverlayColor);
-  const [logoResult, setLogoResult] = useState<string>();
+  const [pending, setPending] = useState<Partial<OverlayDraft>>({});
+  const [error, setError] = useState<string>();
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+  const timer = useRef<number>();
+
+  const flush = async () => {
+    const patch = pendingRef.current;
+    if (!Object.keys(patch).length) return;
+    try {
+      await api.adminPutSettings(patch);
+      setError(undefined);
+      await qc.invalidateQueries({ queryKey: ['admin-settings'] });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    // Keep only what changed again while this was saving.
+    setPending((cur) => {
+      const next: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(cur)) {
+        if (JSON.stringify(v) !== JSON.stringify((patch as Record<string, unknown>)[k])) next[k] = v;
+      }
+      return next as Partial<OverlayDraft>;
+    });
+  };
+
+  // Leaving the tab saves what's still waiting.
+  useEffect(
+    () => () => {
+      window.clearTimeout(timer.current);
+      void flush();
+    },
+    [], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  const change = (patch: Partial<OverlayDraft>, delay = 500) => {
+    setPending((p) => ({ ...p, ...patch }));
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => void flush(), delay);
+  };
+
+  const v: OverlayDraft = {
+    streamOverlayTitle: s.streamOverlayTitle,
+    streamOverlayStyle: s.streamOverlayStyle,
+    streamOverlayColor: s.streamOverlayColor,
+    streamOverlayLogo: s.streamOverlayLogo,
+    streamTitlePlace: s.streamTitlePlace,
+    streamLogoPlace: s.streamLogoPlace,
+    streamQrEnabled: s.streamQrEnabled,
+    streamQrUrl: s.streamQrUrl,
+    streamQrText: s.streamQrText,
+    streamQrPlace: s.streamQrPlace,
+    ...pending,
+  };
+  return { v, change, error };
+}
+
+/**
+ * The top of the Live Stream tab: the preview on the left; the title, Go live
+ * and the checks on the right. Below it, the controls for what's drawn on the
+ * video.
+ */
+function StreamStudio({ s, st }: { s: SettingsState; st?: StreamStatus }) {
+  const draft = useOverlayDraft(s);
+  const v = draft.v;
+  const [typed, setTyped] = useState<{ title: string; subtitle: string }>();
   const logoUrl = s.streamLogoFile ? `/api/stream/logo?v=${s.streamLogoVersion}` : null;
-  const title = st?.title ?? s.streamTitle;
-  const subtitle = st?.subtitle ?? s.streamSubtitle;
+  const serverTitle = st?.title ?? s.streamTitle;
+  const serverSubtitle = st?.subtitle ?? s.streamSubtitle;
+  const on = st?.on ?? s.streamOn;
 
   // Asking keeps the display PC sending a picture about once a second.
   const previewQ = useQuery({
@@ -1604,14 +1691,267 @@ function StreamPictureCard({ s, save, st }: { s: SettingsState; save: SaveFn; st
       : st && !st.displayOpen
         ? "The display page isn't open on the display PC (http://localhost:4000/), so this is a sample picture."
         : 'Opening the camera on the display PC (a few seconds)…');
-  const sound = live ? st?.sound : p?.sound;
+  const sound = live ? undefined : p?.sound;
 
-  // The colour picker fires while dragging: save once it settles.
+  const title = typed?.title ?? serverTitle;
+  const subtitle = typed?.subtitle ?? serverSubtitle;
+  const overlay: StreamOverlay = {
+    title: v.streamOverlayTitle ? title : '',
+    subtitle: v.streamOverlayTitle ? subtitle : '',
+    color: v.streamOverlayColor,
+    style: v.streamOverlayStyle,
+    logo: v.streamOverlayLogo ? logoUrl : null,
+    titlePlace: v.streamTitlePlace,
+    logoPlace: v.streamLogoPlace,
+    qr:
+      v.streamQrEnabled && v.streamQrUrl.trim()
+        ? { url: v.streamQrUrl, text: v.streamQrText, place: v.streamQrPlace }
+        : null,
+  };
+
+  return (
+    <>
+      <Card title="Go live">
+        <div className="grid gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+          <div className="flex flex-col gap-2">
+            <StreamPreview
+              overlay={overlay}
+              picture={hasPicture && p?.at ? { url: `/api/admin/stream/preview.jpg?at=${p.at}`, raw: !!p.raw } : null}
+              onMove={(item, place) => draft.change({ [PLACE_KEY[item]]: place }, 400)}
+            />
+            <span className="text-xs text-theme-text-dim">
+              {hasPicture ? (
+                <>
+                  {live ? (
+                    <span className="font-semibold text-red-400">● Live: what viewers see</span>
+                  ) : (
+                    <span className="font-semibold text-theme-text/80">Preview from the display PC</span>
+                  )}
+                  {' · '}Drag the banner, logo or QR code to move them, or use the controls under “On the picture”.
+                </>
+              ) : (
+                <>
+                  <span className="font-semibold text-theme-text/80">Sample picture</span> · {waitingText}
+                </>
+              )}
+            </span>
+            <div className="text-sm">
+              {hasPicture && !live && p?.micProblem ? (
+                <StatusRow tone="bad" label="Sound" text={p.micProblem} />
+              ) : hasPicture && sound ? (
+                <StatusRow
+                  tone={sound.quietFor >= QUIET_WARN_SECONDS ? 'wait' : 'ok'}
+                  label="Sound"
+                  text={
+                    sound.quietFor >= 3 ? `Quiet for ${fmtDuration(sound.quietFor)} — speak into the mic to check it.` : 'Coming in'
+                  }
+                >
+                  <LevelBar level={sound.level} quiet={sound.quietFor >= QUIET_WARN_SECONDS} />
+                </StatusRow>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-4">
+            <StreamTitleEditor
+              serverTitle={serverTitle}
+              serverSubtitle={serverSubtitle}
+              on={on}
+              onDraft={(t, sub) => setTyped({ title: t, subtitle: sub })}
+            />
+            <GoLivePanel s={s} st={st} />
+          </div>
+        </div>
+      </Card>
+      <PictureCard draft={draft} logoUrl={logoUrl} />
+    </>
+  );
+}
+
+/** Draws the sample background shown until the display PC sends a camera picture. */
+function drawSampleBackground(ctx: CanvasRenderingContext2D, w: number, h: number) {
+  const grad = ctx.createLinearGradient(0, 0, w, h);
+  grad.addColorStop(0, '#3b3f4a');
+  grad.addColorStop(1, '#16181d');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  ctx.font = `500 ${h / 22}px Inter, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.direction = 'ltr';
+  ctx.fillText('camera picture', w / 2, h / 2);
+}
+
+const clamp01 = (n: number) => Math.round(Math.max(0, Math.min(1, n)) * 1000) / 1000;
+
+/**
+ * The camera picture from the display PC with the banner, logo and QR code
+ * drawn on it here, by the same code the display uses on the stream, so
+ * changes show at once. Items can be dragged with the mouse.
+ */
+function StreamPreview({
+  overlay,
+  picture,
+  onMove,
+}: {
+  overlay: StreamOverlay;
+  /** The latest camera picture; `raw` = without the overlay (an older display page sends it with). */
+  picture: { url: string; raw: boolean } | null;
+  onMove: (item: OverlayItem, place: OverlayPlace) => void;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const boxes = useRef<OverlayBoxes>({});
+  const logoRef = useRef<{ url: string | null; logo: OverlayLogo }>({ url: null, logo: null });
+  const drag = useRef<{ item: OverlayItem; x: number; y: number; place: OverlayPlace; box: OverlayBox } | null>(null);
+  const [img, setImg] = useState<HTMLImageElement | null>(null);
+  const [hover, setHover] = useState<OverlayItem | null>(null);
+  const [dragging, setDragging] = useState<OverlayItem | null>(null);
+  const [, setDrawn] = useState(0);
+
+  // The newest camera picture; the previous one stays up until it has loaded, so nothing flickers.
   useEffect(() => {
-    if (color === s.streamOverlayColor || !/^#[0-9a-f]{6}$/i.test(color)) return;
-    const t = window.setTimeout(() => save({ streamOverlayColor: color }), 400);
-    return () => window.clearTimeout(t);
-  }, [color, s.streamOverlayColor]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!picture) {
+      setImg(null);
+      return;
+    }
+    let cancelled = false;
+    const next = new Image();
+    next.src = picture.url;
+    next
+      .decode()
+      .then(() => !cancelled && setImg(next))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [picture?.url]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const raw = picture?.raw ?? true;
+  const width = 1280;
+  const height = img?.naturalWidth ? Math.round((width * img.naturalHeight) / img.naturalWidth) : 720;
+  const overlayKey = JSON.stringify(overlay);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext('2d');
+      if (!canvas || !ctx) return;
+      if (overlay.logo !== logoRef.current.url) {
+        const url = overlay.logo;
+        const logo = url ? await loadOverlayLogo(url).catch(() => null) : null;
+        logoRef.current = { url, logo };
+      }
+      await loadOverlayFonts(overlay);
+      if (cancelled) return;
+      const { width: w, height: h } = canvas;
+      if (img && !raw) {
+        // An older display page sends the picture with the overlay already on it.
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        boxes.current = {};
+      } else {
+        boxes.current = drawStreamOverlay(ctx, w, h, overlay, logoRef.current.logo);
+        ctx.globalCompositeOperation = 'destination-over';
+        if (img) ctx.drawImage(img, 0, 0, w, h);
+        else drawSampleBackground(ctx, w, h);
+        ctx.globalCompositeOperation = 'source-over';
+      }
+      setDrawn((n) => n + 1);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [overlayKey, img, raw, width, height]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const point = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const c = e.currentTarget;
+    const r = c.getBoundingClientRect();
+    return { x: ((e.clientX - r.left) * c.width) / r.width, y: ((e.clientY - r.top) * c.height) / r.height };
+  };
+  const hit = (pt: { x: number; y: number }): OverlayItem | null =>
+    (['title', 'logo', 'qr'] as const).find((k) => {
+      const b = boxes.current[k];
+      return !!b && pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h;
+    }) ?? null;
+  const placeOf = (item: OverlayItem): OverlayPlace =>
+    (item === 'title' ? overlay.titlePlace : item === 'logo' ? overlay.logoPlace : overlay.qr?.place) ??
+    DEFAULT_PLACES[item];
+  const endDrag = () => {
+    drag.current = null;
+    setDragging(null);
+  };
+
+  const outlined = dragging ?? hover;
+  const outline = outlined ? boxes.current[outlined] : undefined;
+
+  return (
+    <div
+      className="relative w-full overflow-hidden rounded-md border border-theme-border/10 bg-black"
+      style={{ aspectRatio: `${width} / ${height}` }}
+    >
+      <canvas
+        ref={canvasRef}
+        width={width}
+        height={height}
+        className="absolute inset-0 h-full w-full select-none"
+        style={{ cursor: dragging ? 'grabbing' : hover ? 'grab' : 'default' }}
+        aria-label="Preview of the stream picture"
+        onPointerDown={(e) => {
+          // Mouse and pen only: on a phone a finger scrolls the page (use the arrows there).
+          if (e.pointerType === 'touch' || e.button !== 0) return;
+          const pt = point(e);
+          const item = hit(pt);
+          const box = item ? boxes.current[item] : undefined;
+          if (!item || !box) return;
+          e.preventDefault();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          drag.current = { item, x: pt.x, y: pt.y, place: placeOf(item), box };
+          setDragging(item);
+        }}
+        onPointerMove={(e) => {
+          if (e.pointerType === 'touch') return;
+          const pt = point(e);
+          const d = drag.current;
+          if (!d) {
+            setHover(hit(pt));
+            return;
+          }
+          onMove(d.item, {
+            ...d.place,
+            x: d.box.freeW ? clamp01(d.place.x + (pt.x - d.x) / d.box.freeW) : d.place.x,
+            y: d.box.freeH ? clamp01(d.place.y + (pt.y - d.y) / d.box.freeH) : d.place.y,
+          });
+        }}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onPointerLeave={() => !drag.current && setHover(null)}
+      />
+      {outline && (
+        <div
+          className="pointer-events-none absolute rounded border-2 border-dashed border-white/80"
+          style={{
+            left: `${(outline.x / width) * 100}%`,
+            top: `${(outline.y / height) * 100}%`,
+            width: `${(outline.w / width) * 100}%`,
+            height: `${(outline.h / height) * 100}%`,
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** The banner, the logo and the QR code: turn each on or off, and place and size it. */
+function PictureCard({ draft, logoUrl }: { draft: OverlayDraftApi; logoUrl: string | null }) {
+  const qc = useQueryClient();
+  const { v, change } = draft;
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const [logoResult, setLogoResult] = useState<string>();
+  // Typed text is kept here, so saving (which trims it) doesn't eat a space while typing.
+  const [qrUrl, setQrUrl] = useState(v.streamQrUrl);
+  const [qrText, setQrText] = useState(v.streamQrText);
 
   const uploadM = useMutation({
     mutationFn: (file: File) => api.adminStreamLogoUpload(file),
@@ -1630,193 +1970,271 @@ function StreamPictureCard({ s, save, st }: { s: SettingsState; save: SaveFn; st
     },
   });
 
-  const overlay: StreamOverlay = {
-    title: s.streamOverlayTitle ? title : '',
-    subtitle: s.streamOverlayTitle ? subtitle : '',
-    color,
-    style: s.streamOverlayStyle,
-    logo: s.streamOverlayLogo ? logoUrl : null,
-  };
-  const overlayKey = JSON.stringify(overlay);
-
-  // The sample picture (no camera yet), drawn with the same code the display uses on the stream.
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const canvas = canvasRef.current;
-      const ctx = canvas?.getContext('2d');
-      if (!canvas || !ctx) return;
-      const logo = overlay.logo ? await loadOverlayLogo(overlay.logo).catch(() => null) : null;
-      await loadOverlayFonts(overlay);
-      if (cancelled) return;
-      const { width: w, height: h } = canvas;
-      const bg = document.createElement('canvas');
-      bg.width = w;
-      bg.height = h;
-      const g = bg.getContext('2d');
-      if (g) {
-        const grad = g.createLinearGradient(0, 0, w, h);
-        grad.addColorStop(0, '#3b3f4a');
-        grad.addColorStop(1, '#16181d');
-        g.fillStyle = grad;
-        g.fillRect(0, 0, w, h);
-        g.fillStyle = 'rgba(255,255,255,0.18)';
-        g.font = `500 ${h / 22}px Inter, sans-serif`;
-        g.textAlign = 'center';
-        g.fillText('camera picture', w / 2, h / 2);
-      }
-      drawStreamOverlay(ctx, w, h, overlay, logo);
-      ctx.globalCompositeOperation = 'destination-over';
-      ctx.drawImage(bg, 0, 0);
-      ctx.globalCompositeOperation = 'source-over';
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [overlayKey]); // eslint-disable-line react-hooks/exhaustive-deps
-
   const styleBtn = (active: boolean) =>
     cn(
-      'rounded-md border px-4 py-2 text-sm font-semibold',
+      'rounded-md border px-3 py-1.5 text-sm font-semibold',
       active
         ? 'border-theme-accent bg-theme-accent/10 text-theme-accent'
         : 'border-theme-border/10 text-theme-text-dim hover:bg-theme-border/5',
     );
+  const target = qrTarget(qrUrl);
+  const qrProblem = !target
+    ? v.streamQrEnabled
+      ? 'Paste the link the code should open.'
+      : undefined
+    : qrModules(target)
+      ? undefined
+      : 'That link is too long for a QR code.';
 
   return (
-    <Card title="Stream picture">
+    <Card title="On the picture">
       <div className="text-sm text-theme-text-dim">
-        What goes out: the display PC's camera with the title banner and logo drawn on it, so YouTube and Facebook
-        show them alike (the masjid screen doesn't). Changes show here, and on a running stream, within a few seconds.
+        Drawn on the video, so YouTube and Facebook viewers see them (the masjid screen doesn't). Changes show in the
+        preview at once, and on a running stream within a few seconds.
       </div>
-      <div className="grid gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-        <div className="flex flex-col gap-2">
-          <div className="relative aspect-video w-full overflow-hidden rounded-md border border-theme-border/10 bg-black">
-            <canvas
-              ref={canvasRef}
-              width={1280}
-              height={720}
-              className={cn('absolute inset-0 h-full w-full', hasPicture && 'invisible')}
-              aria-label="Sample of the title banner and logo"
+      <div className="grid gap-4 lg:grid-cols-3">
+        <OverlayPanel title="Title banner" on={v.streamOverlayTitle} onToggle={(x) => change({ streamOverlayTitle: x }, 0)}>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={() => change({ streamOverlayStyle: 'classic' }, 0)} className={styleBtn(v.streamOverlayStyle !== 'rounded')}>
+              Classic
+            </button>
+            <button type="button" onClick={() => change({ streamOverlayStyle: 'rounded' }, 0)} className={styleBtn(v.streamOverlayStyle === 'rounded')}>
+              Rounded
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {OVERLAY_COLORS.map((c) => (
+              <button
+                key={c}
+                type="button"
+                title={c}
+                aria-label={`Banner colour ${c}`}
+                onClick={() => change({ streamOverlayColor: c }, 0)}
+                className={cn(
+                  'h-7 w-7 rounded-full border-2',
+                  v.streamOverlayColor.toLowerCase() === c ? 'border-theme-text' : 'border-transparent',
+                )}
+                style={{ background: c }}
+              />
+            ))}
+            <input
+              type="color"
+              value={v.streamOverlayColor}
+              onChange={(e) => change({ streamOverlayColor: e.target.value })}
+              className="h-7 w-10 cursor-pointer rounded border border-theme-border/10 bg-transparent"
+              aria-label="Custom banner colour"
             />
-            {hasPicture && p?.at && (
-              <img
-                src={`/api/admin/stream/preview.jpg?at=${p.at}`}
-                alt="Stream preview"
-                className="absolute inset-0 h-full w-full object-contain"
-              />
-            )}
-            <span className="absolute left-2 top-2 rounded bg-black/60 px-2 py-0.5 text-xs font-medium text-white">
-              {hasPicture ? (live ? '● Live: what viewers see' : 'Preview from the display PC') : 'Sample picture'}
-            </span>
           </div>
-          {!hasPicture && <span className="text-xs text-theme-text-dim">{waitingText}</span>}
-          {hasPicture && !live && p?.micProblem ? (
-            <StatusRow tone="bad" label="Sound" text={p.micProblem} />
-          ) : hasPicture && sound ? (
-            <StatusRow
-              tone={sound.quietFor >= QUIET_WARN_SECONDS ? 'wait' : 'ok'}
-              label="Sound"
-              text={
-                sound.quietFor >= 3
-                  ? `Quiet for ${fmtDuration(sound.quietFor)}${live ? '' : ' — speak into the mic to check it'}.`
-                  : 'Coming in'
-              }
-            >
-              <LevelBar level={sound.level} quiet={sound.quietFor >= QUIET_WARN_SECONDS} />
-            </StatusRow>
-          ) : null}
-        </div>
+          <PlaceControls item="title" place={v.streamTitlePlace} onChange={(p) => change({ streamTitlePlace: p })} />
+        </OverlayPanel>
 
-        <div className="flex flex-col gap-4">
-          <Field label="Title banner (bottom left)">
-            <Toggle value={s.streamOverlayTitle} onChange={(v) => save({ streamOverlayTitle: v })} />
+        <OverlayPanel title="Logo" on={v.streamOverlayLogo} onToggle={(x) => change({ streamOverlayLogo: x }, 0)}>
+          <div className="flex flex-wrap items-center gap-2">
+            {logoUrl ? (
+              <img src={logoUrl} alt="Current logo" className="h-10 max-w-[8rem] rounded bg-theme-border/10 object-contain p-1" />
+            ) : (
+              <span className="text-sm text-theme-text-dim/70">No logo yet.</span>
+            )}
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) uploadM.mutate(file);
+                e.target.value = '';
+              }}
+            />
+            <button type="button" onClick={() => fileRef.current?.click()} className={btnSecondary}>
+              {uploadM.isPending ? 'Uploading…' : logoUrl ? 'Replace' : 'Upload logo'}
+            </button>
+            {logoUrl && (
+              <button type="button" onClick={() => removeM.mutate()} className={btnSecondary}>
+                Remove
+              </button>
+            )}
+          </div>
+          {logoResult && <span className={resultCls(logoResult)}>{logoResult}</span>}
+          <span className="text-xs text-theme-text-dim/70">PNG with a transparent background looks best. Up to 5 MB.</span>
+          <PlaceControls item="logo" place={v.streamLogoPlace} onChange={(p) => change({ streamLogoPlace: p })} />
+        </OverlayPanel>
+
+        <OverlayPanel title="QR code" on={v.streamQrEnabled} onToggle={(x) => change({ streamQrEnabled: x }, 0)}>
+          <Field label="Link">
+            <input
+              className={cn(inputCls, 'font-mono text-xs')}
+              value={qrUrl}
+              placeholder="https://maldenislamiccenter.org/donate"
+              onChange={(e) => {
+                setQrUrl(e.target.value);
+                change({ streamQrUrl: e.target.value }, 800);
+              }}
+            />
           </Field>
-          <div className="flex flex-col gap-1.5">
-            <span className="text-sm font-medium text-theme-text-dim">Banner style</span>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => save({ streamOverlayStyle: 'classic' })}
-                className={styleBtn(s.streamOverlayStyle !== 'rounded')}
-              >
-                Classic
-              </button>
-              <button
-                type="button"
-                onClick={() => save({ streamOverlayStyle: 'rounded' })}
-                className={styleBtn(s.streamOverlayStyle === 'rounded')}
-              >
-                Rounded
-              </button>
-            </div>
-          </div>
-          <div className="flex flex-col gap-1.5">
-            <span className="text-sm font-medium text-theme-text-dim">Banner colour</span>
-            <div className="flex flex-wrap items-center gap-2">
-              {OVERLAY_COLORS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  title={c}
-                  aria-label={`Banner colour ${c}`}
-                  onClick={() => setColor(c)}
-                  className={cn(
-                    'h-8 w-8 rounded-full border-2',
-                    color.toLowerCase() === c ? 'border-theme-text' : 'border-transparent',
-                  )}
-                  style={{ background: c }}
-                />
-              ))}
-              <input
-                type="color"
-                value={color}
-                onChange={(e) => setColor(e.target.value)}
-                className="h-8 w-12 cursor-pointer rounded border border-theme-border/10 bg-transparent"
-                aria-label="Custom banner colour"
-              />
-            </div>
-          </div>
-          <Field label="Logo (top right)">
-            <Toggle value={s.streamOverlayLogo} onChange={(v) => save({ streamOverlayLogo: v })} />
+          <Field label="Text under it (optional)">
+            <input
+              className={inputCls}
+              dir="auto"
+              value={qrText}
+              maxLength={60}
+              placeholder="e.g. Scan to donate"
+              onChange={(e) => {
+                setQrText(e.target.value);
+                change({ streamQrText: e.target.value }, 800);
+              }}
+            />
           </Field>
-          <div className="flex flex-col gap-1.5">
-            <div className="flex flex-wrap items-center gap-3">
-              {logoUrl ? (
-                <img
-                  src={logoUrl}
-                  alt="Current logo"
-                  className="h-12 max-w-[10rem] rounded bg-theme-border/10 object-contain p-1"
-                />
-              ) : (
-                <span className="text-sm text-theme-text-dim/70">No logo yet.</span>
-              )}
-              <input
-                ref={fileRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) uploadM.mutate(file);
-                  e.target.value = '';
-                }}
-              />
-              <button type="button" onClick={() => fileRef.current?.click()} className={btnSecondary}>
-                {uploadM.isPending ? 'Uploading…' : logoUrl ? 'Replace logo' : 'Upload logo'}
-              </button>
-              {logoUrl && (
-                <button type="button" onClick={() => removeM.mutate()} className={btnSecondary}>
-                  Remove
-                </button>
-              )}
-            </div>
-            {logoResult && <span className={resultCls(logoResult)}>{logoResult}</span>}
-            <span className="text-xs text-theme-text-dim/70">PNG with a transparent background looks best. Up to 5 MB.</span>
-          </div>
+          {qrProblem ? (
+            <span className="text-xs text-amber-400">{qrProblem}</span>
+          ) : target ? (
+            <span className="break-all text-xs text-theme-text-dim/70">Opens {target}</span>
+          ) : null}
+          <PlaceControls item="qr" place={v.streamQrPlace} onChange={(p) => change({ streamQrPlace: p })} />
+        </OverlayPanel>
+      </div>
+      {draft.error && <span className="text-sm text-red-400">✗ {draft.error}</span>}
+    </Card>
+  );
+}
+
+function OverlayPanel({
+  title,
+  on,
+  onToggle,
+  children,
+}: {
+  title: string;
+  on: boolean;
+  onToggle: (v: boolean) => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-4 rounded-lg border border-theme-border/10 bg-theme-bg/40 p-4">
+      <div className="flex items-center justify-between gap-3">
+        <span className="font-semibold text-theme-text">{title}</span>
+        <Toggle value={on} onChange={onToggle} />
+      </div>
+      <div className={cn('flex flex-col gap-4', !on && 'opacity-50')}>{children}</div>
+    </div>
+  );
+}
+
+/** One arrow press moves an item this share of the room it has (about 20 presses from edge to edge). */
+const NUDGE = 0.05;
+const SCALE_STEP = 0.1;
+
+/** A small square with a dot in one corner: "put it in this corner". */
+function CornerIcon({ x, y }: { x: 0 | 1; y: 0 | 1 }) {
+  return (
+    <span className="relative block h-3.5 w-3.5 rounded-[3px] border border-current">
+      <span
+        className="absolute h-1.5 w-1.5 rounded-[1px] bg-current"
+        style={{ [x ? 'right' : 'left']: 1, [y ? 'bottom' : 'top']: 1 }}
+      />
+    </span>
+  );
+}
+
+/** Corners to jump to, arrows to nudge, a reset, and the size. */
+function PlaceControls({
+  item,
+  place,
+  onChange,
+}: {
+  item: OverlayItem;
+  place: OverlayPlace;
+  onChange: (p: OverlayPlace) => void;
+}) {
+  const set = (patch: Partial<OverlayPlace>) => {
+    const next = { ...place, ...patch };
+    onChange({ x: clamp01(next.x), y: clamp01(next.y), scale: Math.round(next.scale * 100) / 100 });
+  };
+  const def = DEFAULT_PLACES[item];
+  const btn =
+    'flex h-8 w-8 items-center justify-center rounded-md border border-theme-border/10 text-theme-text-dim hover:bg-theme-border/10 hover:text-theme-text disabled:opacity-30 disabled:hover:bg-transparent';
+  const at = (x: number, y: number) => Math.abs(place.x - x) < 0.001 && Math.abs(place.y - y) < 0.001;
+  const corner = (x: 0 | 1, y: 0 | 1, label: string) => (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      onClick={() => set({ x, y })}
+      className={cn(btn, at(x, y) && 'border-theme-accent/60 text-theme-accent')}
+    >
+      <CornerIcon x={x} y={y} />
+    </button>
+  );
+  const arrow = (dx: number, dy: number, label: string, icon: React.ReactNode, disabled: boolean) => (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => set({ x: place.x + dx, y: place.y + dy })}
+      className={btn}
+    >
+      {icon}
+    </button>
+  );
+
+  return (
+    <div className="flex flex-wrap items-start gap-6">
+      <div className="flex flex-col gap-1.5">
+        <span className="text-sm font-medium text-theme-text-dim">Position</span>
+        <div className="grid w-max grid-cols-3 gap-1">
+          {corner(0, 0, 'Top left corner')}
+          {arrow(0, -NUDGE, 'Move up', <ChevronUp size={16} />, place.y <= 0)}
+          {corner(1, 0, 'Top right corner')}
+          {arrow(-NUDGE, 0, 'Move left', <ChevronLeft size={16} />, place.x <= 0)}
+          <button
+            type="button"
+            title="Back to where it starts"
+            aria-label="Back to where it starts"
+            disabled={at(def.x, def.y)}
+            onClick={() => set({ x: def.x, y: def.y })}
+            className={btn}
+          >
+            <RotateCcw size={14} />
+          </button>
+          {arrow(NUDGE, 0, 'Move right', <ChevronRight size={16} />, place.x >= 1)}
+          {corner(0, 1, 'Bottom left corner')}
+          {arrow(0, NUDGE, 'Move down', <ChevronDown size={16} />, place.y >= 1)}
+          {corner(1, 1, 'Bottom right corner')}
         </div>
       </div>
-    </Card>
+      <div className="flex flex-col gap-1.5">
+        <span className="text-sm font-medium text-theme-text-dim">Size</span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            title="Smaller"
+            aria-label="Smaller"
+            disabled={place.scale <= MIN_SCALE + 0.001}
+            onClick={() => set({ scale: Math.max(MIN_SCALE, place.scale - SCALE_STEP) })}
+            className={btn}
+          >
+            <Minus size={16} />
+          </button>
+          <span className="w-12 text-center text-sm tabular-nums text-theme-text">{Math.round(place.scale * 100)}%</span>
+          <button
+            type="button"
+            title="Bigger"
+            aria-label="Bigger"
+            disabled={place.scale >= MAX_SCALE - 0.001}
+            onClick={() => set({ scale: Math.min(MAX_SCALE, place.scale + SCALE_STEP) })}
+            className={btn}
+          >
+            <Plus size={16} />
+          </button>
+        </div>
+        {Math.abs(place.scale - 1) > 0.001 && (
+          <button type="button" onClick={() => set({ scale: 1 })} className="self-start text-xs text-theme-accent hover:underline">
+            Normal size
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 

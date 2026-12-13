@@ -402,7 +402,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       }
     };
 
-    /** About once a second while Admin looks: a small picture of what goes out (or would). */
+    /** About once a second while Admin looks: a small picture of the camera (Admin draws the overlay on it). */
     let snapping = false;
     const sendSnapshot = async () => {
       if (!previewWanted || snapping || disposed) return;
@@ -420,6 +420,8 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
           method: 'POST',
           headers: {
             'Content-Type': 'image/jpeg',
+            // The plain camera: Admin draws the banner, logo and QR code on it.
+            'X-Preview-Raw': '1',
             ...(level !== undefined ? { 'X-Stream-Level': level.toFixed(1) } : {}),
             ...(micProblem ? { 'X-Preview-Mic': encodeURIComponent(micProblem) } : {}),
           },
@@ -486,7 +488,7 @@ type Compositor = {
   /** When the last new camera frame went through. */
   lastFrameAt: () => number;
   setOverlay: (o: StreamOverlay | null) => void;
-  /** A small JPEG of the next frame as it goes out; null if none came within 3s. */
+  /** A small JPEG of the next camera frame (without the overlay); null if none came within 3s. */
   snapshot: (width: number) => Promise<Blob | null>;
   dispose: () => void;
 };
@@ -528,7 +530,7 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
   const redraw = async () => {
     const mine = ++drawing;
     const o = wanted;
-    if (!o || (!o.title && !o.logo)) {
+    if (!o || (!o.title && !o.logo && !o.qr)) {
       worker.postMessage({ type: 'overlay', bitmap: null });
       return;
     }

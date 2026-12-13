@@ -13,6 +13,7 @@ import {
   PostPrayerDhikr,
   saveSettings,
   SettingsShape,
+  type OverlayPlace,
 } from './db';
 import {
   adminConfigured,
@@ -169,7 +170,21 @@ function streamOverlay(s: SettingsShape) {
     color: s.streamOverlayColor,
     style: s.streamOverlayStyle,
     logo: s.streamOverlayLogo && s.streamLogoFile ? `/api/stream/logo?v=${s.streamLogoVersion}` : null,
+    titlePlace: s.streamTitlePlace,
+    logoPlace: s.streamLogoPlace,
+    qr: s.streamQrEnabled && s.streamQrUrl ? { url: s.streamQrUrl, text: s.streamQrText, place: s.streamQrPlace } : null,
   };
+}
+
+/** A position and size on the stream picture, as sent by Admin; null if it isn't one. */
+function sanitizePlace(raw: unknown): OverlayPlace | null {
+  const e = (raw ?? {}) as Record<string, unknown>;
+  const x = Number(e.x);
+  const y = Number(e.y);
+  const scale = Number(e.scale);
+  if (![x, y, scale].every(Number.isFinite)) return null;
+  const r = (v: number, min: number, max: number) => Math.round(Math.max(min, Math.min(max, v)) * 1000) / 1000;
+  return { x: r(x, 0, 1), y: r(y, 0, 1), scale: r(scale, 0.5, 2) };
 }
 
 // Every display polls this; the one on the display PC sends the video while it says so.
@@ -211,6 +226,7 @@ app.post(
       body,
       Number.isFinite(level) ? Math.max(-120, Math.min(0, level)) : undefined,
       mic ? decodeURIComponent(mic) : undefined,
+      req.header('x-preview-raw') === '1',
     );
     res.json({ ok: true });
   },
@@ -536,10 +552,36 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
   delete (body as Record<string, unknown>).streamOn;
   delete (body as Record<string, unknown>).streamLogoFile;
   delete (body as Record<string, unknown>).streamLogoVersion;
+  for (const key of ['streamTitlePlace', 'streamLogoPlace', 'streamQrPlace'] as const) {
+    if (body[key] === undefined) continue;
+    const place = sanitizePlace(body[key]);
+    if (!place) {
+      res.status(400).json({ error: `${key} must be { x, y, scale }` });
+      return;
+    }
+    body[key] = place;
+  }
+  if (body.streamQrUrl !== undefined) {
+    const v = String(body.streamQrUrl).trim();
+    if (/\s/.test(v) || v.length > 500) {
+      res.status(400).json({ error: 'The QR code link must be a single address without spaces (up to 500 characters)' });
+      return;
+    }
+    body.streamQrUrl = v;
+  }
+  if (body.streamQrText !== undefined) {
+    const v = String(body.streamQrText).replace(/\s+/g, ' ').trim();
+    if (v.length > 60) {
+      res.status(400).json({ error: 'The text under the QR code can have up to 60 characters' });
+      return;
+    }
+    body.streamQrText = v;
+  }
   for (const key of [
     'streamScheduleEnabled',
     'streamOverlayTitle',
     'streamOverlayLogo',
+    'streamQrEnabled',
   ] as const) {
     if (body[key] !== undefined && typeof body[key] !== 'boolean') {
       res.status(400).json({ error: `${key} must be a boolean` });

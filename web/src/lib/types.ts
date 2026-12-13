@@ -236,6 +236,13 @@ export type WebsiteStreamStatus = {
   }[];
 };
 
+/**
+ * Where something sits on the stream picture: `x` from 0 (as far left as it
+ * goes) to 1 (as far right), `y` from 0 (top) to 1 (bottom); `scale` 1 = normal
+ * size. Keep in sync with server/db.ts.
+ */
+export type OverlayPlace = { x: number; y: number; scale: number };
+
 /** What the display draws over the streamed video (from /api/stream/state). */
 export type StreamOverlay = {
   /** '' = no title banner. */
@@ -245,6 +252,11 @@ export type StreamOverlay = {
   color: string;
   /** classic: dark panel with a colour bar; rounded: a pill filled with the colour. */
   style?: 'classic' | 'rounded';
-  /** URL of the logo for the top-right corner, or null for none. */
+  /** URL of the logo, or null for none. */
   logo: string | null;
+  /** Where the title banner and the logo go (default bottom left and top right). */
+  titlePlace?: OverlayPlace;
+  logoPlace?: OverlayPlace;
+  /** A QR code with a short text under it (default bottom right), or null for none. */
+  qr?: { url: string; text: string; place?: OverlayPlace } | null;
 };

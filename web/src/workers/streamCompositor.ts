@@ -1,6 +1,6 @@
 /**
- * Lays the stream overlay (title banner + logo, drawn by the page as one
- * transparent image) over every camera frame, off the main thread so the
+ * Lays the stream overlay (title banner, logo and QR code, drawn by the page
+ * as one transparent image) over every camera frame, off the main thread so the
  * display's animations can't make the stream stutter.
  *
  * The page hands over the camera's frames (MediaStreamTrackProcessor) and a
@@ -12,7 +12,11 @@
 type InMessage =
   | { type: 'start'; readable: ReadableStream<VideoFrame>; writable: WritableStream<VideoFrame> }
   | { type: 'overlay'; bitmap: ImageBitmap | null }
-  /** Send a small picture of the next frame, as it goes out (for the Admin preview). */
+  /**
+   * Send a small picture of the next camera frame, without the overlay: the
+   * Admin preview draws the overlay on it with the same code, so its changes
+   * show at once.
+   */
   | { type: 'snapshot'; width: number };
 
 export type CompositorMessage =
@@ -61,8 +65,8 @@ function composite(frame: VideoFrame, out: TransformStreamDefaultController<Vide
     size = `${w}x${h}`;
     scope.postMessage({ type: 'size', width: w, height: h });
   }
+  if (snapshotWidth) snapshot(frame, w, h);
   if (!overlay) {
-    if (snapshotWidth) snapshot(frame, w, h);
     out.enqueue(frame);
     return;
   }
@@ -71,13 +75,11 @@ function composite(frame: VideoFrame, out: TransformStreamDefaultController<Vide
     ctx = canvas.getContext('2d', { alpha: false });
   }
   if (!ctx) {
-    if (snapshotWidth) snapshot(frame, w, h);
     out.enqueue(frame);
     return;
   }
   ctx.drawImage(frame, 0, 0, w, h);
   ctx.drawImage(overlay, 0, 0, w, h);
-  if (snapshotWidth) snapshot(canvas, w, h);
   const composed = new VideoFrame(canvas, {
     timestamp: frame.timestamp,
     duration: frame.duration ?? undefined,
@@ -86,8 +88,8 @@ function composite(frame: VideoFrame, out: TransformStreamDefaultController<Vide
   out.enqueue(composed);
 }
 
-/** A small JPEG of what goes out, scaled to `snapshotWidth`. */
-function snapshot(source: VideoFrame | OffscreenCanvas, w: number, h: number) {
+/** A small JPEG of the camera frame, scaled to `snapshotWidth`. */
+function snapshot(source: VideoFrame, w: number, h: number) {
   const sw = snapshotWidth;
   snapshotWidth = 0;
   if (!w || !h) return;

@@ -14,7 +14,8 @@ import { SOUND_DB } from './stream';
 const WANTED_MS = 8_000;
 
 let wantedUntil = 0;
-let image: { jpeg: Buffer; at: number; micProblem?: string } | null = null;
+/** `raw`: the plain camera, without the banner, logo and QR code (Admin draws them on, so changes show at once). */
+let image: { jpeg: Buffer; at: number; micProblem?: string; raw: boolean } | null = null;
 let problem: { message: string; at: number } | null = null;
 let sound: { level: number; at: number; lastSoundAt: number | null; since: number } | null = null;
 
@@ -51,9 +52,9 @@ export function wantPreview() {
  * A picture from the display, and the mic level (dBFS) when it measured one,
  * or why there's no sound.
  */
-export function acceptPreview(jpeg: Buffer, level?: number, micProblem?: string) {
+export function acceptPreview(jpeg: Buffer, level?: number, micProblem?: string, raw = false) {
   const now = Date.now();
-  image = { jpeg, at: now, micProblem: micProblem?.slice(0, 300) };
+  image = { jpeg, at: now, micProblem: micProblem?.slice(0, 300), raw };
   problem = null;
   if (level !== undefined) {
     const loud = level > SOUND_DB;
@@ -83,6 +84,8 @@ export function previewStatus(): {
   problem?: string;
   /** Why the preview has no sound (no mic, blocked…). */
   micProblem?: string;
+  /** The picture is the plain camera: draw the overlay on it (older display pages send it with the overlay). */
+  raw?: boolean;
   /** The mic, measured for the preview (not while live: the stream status has it then). */
   sound?: { level: number; quietFor: number };
 } {
@@ -93,6 +96,7 @@ export function previewStatus(): {
     age: image ? Math.round((now - image.at) / 1000) : undefined,
     problem: problem && (!image || problem.at > image.at) ? problem.message : undefined,
     micProblem: image?.micProblem,
+    raw: image?.raw,
     sound: freshSound
       ? {
           level: Math.round(freshSound.level),

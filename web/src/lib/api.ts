@@ -1,4 +1,5 @@
 import type {
+  OverlayPlace,
   PublicSettings,
   StreamSlot,
   StreamStatus,
@@ -69,6 +70,12 @@ export const api = {
         streamOverlayLogo: boolean;
         streamOverlayColor: string;
         streamOverlayStyle: 'classic' | 'rounded';
+        streamTitlePlace: OverlayPlace;
+        streamLogoPlace: OverlayPlace;
+        streamQrEnabled: boolean;
+        streamQrUrl: string;
+        streamQrText: string;
+        streamQrPlace: OverlayPlace;
         streamLogoFile: string;
         streamLogoVersion: number;
         streamYoutubePrivacy: 'public' | 'unlisted' | 'private';
@@ -148,6 +155,8 @@ export const api = {
       age?: number;
       problem?: string;
       micProblem?: string;
+      /** The picture is the plain camera: Admin draws the banner, logo and QR code on it. */
+      raw?: boolean;
       sound?: { level: number; quietFor: number };
     }>('/api/admin/stream/preview'),
   adminStreamStart: () => j<StreamStatus>('/api/admin/stream/start', { method: 'POST' }),

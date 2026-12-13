@@ -73,6 +73,14 @@ export type StreamSlot = {
   subtitle: string; // second line of the on-screen title (e.g. the speaker)
 };
 
+/**
+ * Where something sits on the stream picture: `x` from 0 (as far left as it
+ * goes) to 1 (as far right), `y` from 0 (top) to 1 (bottom), within the room
+ * the frame leaves around it, so it never runs off the edge. `scale`: its size,
+ * 1 = normal.
+ */
+export type OverlayPlace = { x: number; y: number; scale: number };
+
 export type SettingsShape = {
   masjidalEmail: string;
   masjidalPassword: string;
@@ -135,6 +143,12 @@ export type SettingsShape = {
   streamOverlayLogo: boolean;       // burn the logo into the stream (top right)
   streamOverlayColor: string;       // banner accent, '#rrggbb'
   streamOverlayStyle: 'classic' | 'rounded'; // dark panel with a colour bar, or a rounded pill in the colour
+  streamTitlePlace: OverlayPlace;   // the title banner; default bottom left
+  streamLogoPlace: OverlayPlace;    // the logo; default top right
+  streamQrEnabled: boolean;         // draw a QR code on the stream
+  streamQrUrl: string;              // what the QR code opens ('' = none)
+  streamQrText: string;             // short text under the QR code, e.g. "Scan to donate" ('' = none)
+  streamQrPlace: OverlayPlace;      // the QR code; default bottom right
   streamLogoFile: string;           // file name in data/ ('' = no logo)
   streamLogoVersion: number;        // bumped on every upload, busts the display's cache
   streamYoutubePrivacy: 'public' | 'unlisted' | 'private'; // when the YouTube account is connected
@@ -211,6 +225,12 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   streamOverlayLogo: true,
   streamOverlayColor: '#d4af37',
   streamOverlayStyle: 'classic',
+  streamTitlePlace: { x: 0, y: 1, scale: 1 },
+  streamLogoPlace: { x: 1, y: 0, scale: 1 },
+  streamQrEnabled: false,
+  streamQrUrl: '',
+  streamQrText: '',
+  streamQrPlace: { x: 1, y: 1, scale: 1 },
   streamLogoFile: '',
   streamLogoVersion: 0,
   streamYoutubePrivacy: 'unlisted',

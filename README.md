@@ -44,16 +44,16 @@ chrome --kiosk http://localhost:4000/
 
 ## Live streaming
 
-Admin → **Live Stream** sends the display's camera (the same input as the live feed, e.g. NDI) and its microphone to YouTube, a Facebook Page, or both, with the stream title in a banner at the bottom left and the masjid logo at the top right.
+Admin → **Live Stream** sends the display's camera (the same input as the live feed, e.g. NDI) and its microphone to YouTube, a Facebook Page, or both, with the stream title in a banner, the masjid logo and, if you like, a QR code drawn on the video.
 
-How it works: the display page (open in Chrome **on the display PC**, at `http://localhost:4000/`) records the camera and mic, draws the title banner and logo onto the video, and hands the recording to the local server. The server encodes it once with FFmpeg and pushes a copy to each platform over RTMPS. If one platform drops, only that one reconnects. Only a display opened on the PC itself (localhost) is accepted as the source, and only one tab there sends at a time; `/?test=…` preview tabs never do.
+How it works: the display page (open in Chrome **on the display PC**, at `http://localhost:4000/`) records the camera and mic, draws the title banner, logo and QR code onto the video, and hands the recording to the local server. The server encodes it once with FFmpeg and pushes a copy to each platform over RTMPS. If one platform drops, only that one reconnects. Only a display opened on the PC itself (localhost) is accepted as the source, and only one tab there sends at a time; `/?test=…` preview tabs never do.
 
 ### Setup, once
 
-1. `npm install` on the display PC (downloads FFmpeg via `ffmpeg-static`).
+1. `npm install` on the display PC (downloads FFmpeg via `ffmpeg-static`). Run it again after an update that adds a package (the QR code needs `qrcode-generator`).
 2. **Facebook Page** (optional): connect the Page so each stream goes live on it by itself (below). Or use a stream key: facebook.com/live/producer → your Page → Streaming software → Advanced settings → turn on *Persistent stream key*, and paste the server URL and stream key into Admin → Live Stream → Facebook Page. With a key, someone has to press Go live in Live Producer every time.
 3. **YouTube** (optional): either paste the stream key from YouTube Studio (title and privacy then come from YouTube Studio), or connect the YouTube account so Admin chooses them (below).
-4. Under *Stream picture*, upload the logo and pick the banner style (Classic, or Rounded like a name tag) and colour. The live preview beside them shows what viewers will see.
+4. Under *On the picture*, upload the logo and pick the banner style (Classic, or Rounded like a name tag) and colour. The preview at the top of the tab shows what viewers will see.
 
 ### Connect YouTube (title and public / unlisted / private from Admin)
 
@@ -88,8 +88,18 @@ If creating the live video fails and a stream key is saved, Facebook falls back 
 
 ### Going live
 
+The top of the Live Stream tab has the preview on the left, and on the right the title, the second line, **Go live** / **Stop stream** and the checks.
+
 - **By hand:** set the title (and an optional second line, e.g. the speaker) and press **Go live**. Saving a new title while live changes the banner within seconds, and also renames the YouTube video and the Facebook live video when they're connected. Press **Stop stream** when done.
 - **On a schedule:** under *Stream schedule*, add slots that repeat every week (e.g. Friday 12:15–13:00) or happen on one date, each with its own title. At the start of a slot the stream goes live with that title; at the end it stops. Go live and Stop still work in between. Back-to-back or overlapping slots run as one stream, and the title follows the newest slot.
+
+### On the picture
+
+The title banner, the logo and a QR code each have a switch, a place and a size. Changes show in the preview at once and on a running stream within a few seconds.
+
+- **Move:** drag it on the preview with the mouse, or use its position pad: the corner squares jump to a corner, the arrows nudge it, and the middle button puts it back where it starts (banner bottom left, logo top right, QR code bottom right). It always stays inside the picture.
+- **Size:** − and + (50% to 200%).
+- **QR code:** paste the link (https:// is added if it's missing) and an optional short text under it, e.g. *Scan to donate*. It's drawn as a white card, sharp enough to scan even when a slow upload lowers the stream to 360p.
 
 ### From the website (Muse)
 
@@ -107,8 +117,8 @@ Admins can ask Muse in WhatsApp to start the stream now, stop it now, or schedul
 
 Under the Go live button:
 
-- **Before going live:** whether the display page is open on the display PC, YouTube is linked (and which channel and privacy), the Facebook Page is linked (or has a stream key), and FFmpeg can run.
-- **Stream picture:** a preview of exactly what goes out (camera, title banner, logo), refreshed every second, with the mic's level. It shows whenever the Live Stream tab is open: before going live the display PC opens the camera just for it, and while live it shows the stream itself.
+- **Before going live:** whether the display page is open on the display PC, YouTube is linked (and which channel and privacy), and the Facebook Page is linked (or has a stream key). FFmpeg shows up only if it can't run.
+- **Preview:** the display PC's camera, refreshed every second, with the banner, logo and QR code drawn on it by the same code the stream uses, and the mic's level. It shows whenever the Live Stream tab is open: before going live the display PC opens the camera just for it.
 - **While live:**
   - **Video:** coming in from the display, with its frame rate.
   - **Upload:** whether the internet upload keeps up with every platform, and at what quality.
