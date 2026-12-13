@@ -756,23 +756,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
       <StreamScheduleCard s={s} save={save} />
       <h3 className="mb-3 mt-8 text-sm font-semibold uppercase tracking-wide text-theme-text-dim">Setup</h3>
       <YoutubeCard s={s} save={save} st={st} />
-      <CollapsibleCard
-        title="Facebook Page"
-        summary={!s.streamFacebookEnabled ? 'Off' : s.streamFacebookKey ? 'Stream key saved' : 'Not set up yet'}
-        tone={!s.streamFacebookEnabled ? 'off' : s.streamFacebookKey ? 'ok' : 'bad'}
-      >
-        <Field label="Stream to Facebook">
-          <Toggle value={s.streamFacebookEnabled} onChange={(v) => save({ streamFacebookEnabled: v })} />
-        </Field>
-        <div className="text-xs text-theme-text-dim/70">
-          facebook.com/live/producer → choose your Page → Streaming software. Turn on “Persistent stream key” under
-          Advanced settings so the key stays the same, then copy the Server URL and Stream key below.{' '}
-          <b>Facebook doesn't publish by itself:</b> each time, once the stream has started, open Live Producer (the
-          preview appears there within a minute) and press <b>Go live</b>. The post's title is set there too; the
-          title banner shows on the video itself.
-        </div>
-        <StreamKeyFields s={s} urlKey="streamFacebookUrl" keyKey="streamFacebookKey" />
-      </CollapsibleCard>
+      <FacebookCard s={s} save={save} st={st} />
 
       <CollapsibleCard title="Quality" summary={s.streamQuality}>
         <Field
@@ -826,7 +810,7 @@ function GoLiveCard({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const on = st?.on ?? s.streamOn;
   const ready =
     (s.streamYoutubeEnabled && (!!st?.youtube.connected || !!s.streamYoutubeKey)) ||
-    (s.streamFacebookEnabled && !!s.streamFacebookKey);
+    (s.streamFacebookEnabled && (!!st?.facebook.connected || !!s.streamFacebookKey));
   const sched = st?.schedule;
 
   return (
@@ -859,7 +843,9 @@ function GoLiveCard({ s, st }: { s: SettingsState; st?: StreamStatus }) {
           </button>
         )}
         {!ready && !on && (
-          <span className="text-sm text-theme-text-dim">Connect YouTube or add a stream key below first.</span>
+          <span className="text-sm text-theme-text-dim">
+            Connect YouTube or the Facebook Page (or add a stream key) below first.
+          </span>
         )}
         {actionError && <span className="text-sm text-red-400">{actionError}</span>}
       </div>
@@ -892,6 +878,7 @@ const PRIVACY_TEXT = { public: 'Public', unlisted: 'Unlisted', private: 'Private
 /** Before going live: is everything the stream needs in place? */
 function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
   const yt = st.youtube;
+  const fb = st.facebook;
   return (
     <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
       <span className="font-medium text-theme-text-dim">Ready to go live?</span>
@@ -929,14 +916,24 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
       )}
       {!s.streamFacebookEnabled ? (
         <StatusRow tone="off" label="Facebook" text="Off" />
-      ) : s.streamFacebookKey ? (
+      ) : fb.connected ? (
         <StatusRow
           tone="ok"
           label="Facebook"
-          text="Stream key saved. After going live, press Go live in Facebook Live Producer to publish it."
+          text={`Linked to the Page “${fb.pageName ?? 'your Page'}” · each stream goes live there by itself, with its title`}
+        />
+      ) : s.streamFacebookKey ? (
+        <StatusRow
+          tone={fb.problem ? 'wait' : 'ok'}
+          label="Facebook"
+          text={
+            fb.problem
+              ? `Stream key saved, but: ${fb.problem}`
+              : 'Stream key saved. After going live, press Go live in Facebook Live Producer to publish it (or connect the Page under Setup so it publishes by itself).'
+          }
         />
       ) : (
-        <StatusRow tone="bad" label="Facebook" text="No stream key yet: add it under Facebook Page below." />
+        <StatusRow tone="bad" label="Facebook" text={fb.problem ?? 'Not linked yet: connect the Page below.'} />
       )}
       <StatusRow
         tone={!st.engine ? 'wait' : st.engine.ok ? 'ok' : 'bad'}
@@ -970,20 +967,22 @@ function LiveChecks({ st }: { st: StreamStatus }) {
       {st.receiving && st.sourceError && <span className="text-xs text-amber-400">{st.sourceError}</span>}
       {st.receiving && <SoundCheck st={st} />}
       {st.destinations.map((d) => {
-        const c = destinationCheck(d, d.id === 'youtube' ? st.youtube.health : undefined);
-        const facebook = d.id === 'facebook' && d.state === 'live';
+        const c = destinationCheck(d, st);
+        // With a stream key, someone has to publish it in Live Producer.
+        const producer = d.id === 'facebook' && d.state === 'live' && !st.facebook.viaPage;
         return (
           <StatusRow
             key={d.id}
             tone={c.tone}
             label={d.label}
             text={c.text}
-            link={facebook ? 'https://www.facebook.com/live/producer' : d.watchUrl}
-            linkText={facebook ? 'Open Live Producer ↗' : undefined}
+            link={producer ? 'https://www.facebook.com/live/producer' : d.watchUrl}
+            linkText={producer ? 'Open Live Producer ↗' : undefined}
           />
         );
       })}
       {st.youtube.note && <span className="text-xs text-amber-400">{st.youtube.note}</span>}
+      {st.facebook.note && <span className="text-xs text-amber-400">{st.facebook.note}</span>}
     </div>
   );
 }
@@ -1035,20 +1034,15 @@ function SoundCheck({ st }: { st: StreamStatus }) {
 /** After this long sending without YouTube starting the broadcast, say so. */
 const YOUTUBE_SLOW_START_MS = 90_000;
 
-function destinationCheck(
-  d: StreamDestinationStatus,
-  health: StreamStatus['youtube']['health'],
-): { tone: 'ok' | 'wait' | 'bad'; text: string } {
+type Check = { tone: 'ok' | 'wait' | 'bad'; text: string };
+
+function destinationCheck(d: StreamDestinationStatus, st: StreamStatus): Check {
   if (d.state !== 'live') {
     return { tone: d.state === 'error' ? 'bad' : 'wait', text: d.message ?? DEST_STATE_TEXT[d.state] };
   }
   const since = d.liveSince ? fmtDuration((Date.now() - d.liveSince) / 1000) : '';
-  if (d.id === 'facebook') {
-    return {
-      tone: 'ok',
-      text: `Facebook is receiving it${since ? ` · ${since}` : ''}. To publish it, press Go live in Live Producer.`,
-    };
-  }
+  if (d.id === 'facebook') return facebookCheck(st.facebook, since);
+  const health = st.youtube.health;
   // YouTube with a stream key (no account linked), or not checked yet.
   if (!health) return { tone: 'ok', text: `YouTube is receiving it${since ? ` · ${since}` : ''}` };
   if (health.error) return { tone: 'ok', text: `Sending for ${since} · couldn't check with YouTube: ${health.error}` };
@@ -1077,6 +1071,49 @@ function destinationCheck(
     };
   }
   return { tone: 'wait', text: 'YouTube has the video and is starting the broadcast (up to a minute)…' };
+}
+
+function facebookCheck(fb: StreamStatus['facebook'], since: string): Check {
+  if (!fb.viaPage) {
+    return {
+      tone: 'ok',
+      text: `Facebook is receiving it${since ? ` · ${since}` : ''}. To publish it, press Go live in Live Producer.`,
+    };
+  }
+  if (fb.problem) {
+    return {
+      tone: 'wait',
+      text: `Sending for ${since}, but ${fb.problem.replace(/ Connect again\.$/, '')}: after Stop, check the live video has ended on the Page (end it there if not), then connect again under Setup.`,
+    };
+  }
+  const h = fb.health;
+  if (!h) return { tone: 'ok', text: `Facebook is receiving it${since ? ` · ${since}` : ''}` };
+  if (h.error) return { tone: 'ok', text: `Sending for ${since} · couldn't check with Facebook: ${h.error}` };
+  switch (h.status) {
+    case 'LIVE':
+      return { tone: 'ok', text: `On air on the Page${since ? ` · ${since}` : ''}` };
+    case 'LIVE_STOPPED':
+      return { tone: 'wait', text: "Live on the Page, but Facebook isn't getting the video right now." };
+    case 'UNPUBLISHED': {
+      const waited = h.startingSince ? Date.now() - h.startingSince : 0;
+      if (waited > YOUTUBE_SLOW_START_MS) {
+        return {
+          tone: 'bad',
+          text: `Facebook has the video but still hasn't put it on the Page after ${fmtDuration(waited / 1000)}. Check the Page's Live Producer.`,
+        };
+      }
+      return { tone: 'wait', text: 'Facebook has the video and is putting it on the Page (up to a minute)…' };
+    }
+    case undefined:
+    case 'VOD':
+    case 'PROCESSING':
+      return {
+        tone: 'bad',
+        text: 'The live video was ended or removed on Facebook, so viewers no longer see it. Stop, then Go live to start a new one.',
+      };
+    default:
+      return { tone: 'ok', text: `Sending for ${since} · Facebook says ${h.status.toLowerCase().replace(/_/g, ' ')}` };
+  }
 }
 
 function sourceText(st: StreamStatus): string {
@@ -1194,7 +1231,7 @@ function StreamTitleEditor({
   return (
     <div className="flex flex-col gap-3">
       <div className="grid gap-3 md:grid-cols-2">
-        <Field label="Title" hint="On the video's banner, and the YouTube video title.">
+        <Field label="Title" hint="On the video's banner, and the title of the YouTube and Facebook videos.">
           <input className={inputCls} dir="auto" value={title} maxLength={100} onChange={edit(setTitle)} />
         </Field>
         <Field label="Second line (optional)" hint="Under the title on the banner, e.g. the speaker.">
@@ -1876,6 +1913,250 @@ function YoutubeCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: Str
             here.
           </div>
           <StreamKeyFields s={s} urlKey="streamYoutubeUrl" keyKey="streamYoutubeKey" />
+        </div>
+      </details>
+    </CollapsibleCard>
+  );
+}
+
+function FacebookCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: StreamStatus }) {
+  const qc = useQueryClient();
+  const fb = st?.facebook;
+  const [appId, setAppId] = useState(s.facebookAppId);
+  const [secret, setSecret] = useState(s.facebookAppSecret);
+  const [showSecret, setShowSecret] = useState(false);
+  const [token, setToken] = useState('');
+  const [pages, setPages] = useState<{ id: string; name: string }[]>();
+  const [result, setResult] = useState<string>();
+
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ['admin-settings'] });
+    qc.invalidateQueries({ queryKey: ['admin-stream'] });
+  };
+  const connected = (pageName: string) => {
+    setResult(`✓ Connected to the Page “${pageName}”`);
+    setToken('');
+    setPages(undefined);
+    refresh();
+  };
+  const saveAppM = useMutation({
+    mutationFn: () => api.adminPutSettings({ facebookAppId: appId, facebookAppSecret: secret }),
+    onMutate: () => setResult(undefined),
+    onSuccess: () => {
+      setResult('✓ Saved');
+      refresh();
+    },
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const connectM = useMutation({
+    mutationFn: () => api.adminFacebookConnect(token),
+    onMutate: () => {
+      setResult(undefined);
+      setPages(undefined);
+    },
+    onSuccess: (r) => {
+      if ('choose' in r) {
+        setPages(r.choose);
+        setToken('');
+      } else connected(r.pageName);
+    },
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const chooseM = useMutation({
+    mutationFn: (pageId: string) => api.adminFacebookChoosePage(pageId),
+    onMutate: () => setResult(undefined),
+    onSuccess: (r) => connected(r.pageName),
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const disconnectM = useMutation({
+    mutationFn: () => api.adminFacebookDisconnect(),
+    onMutate: () => setResult(undefined),
+    onSuccess: refresh,
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+
+  const appDirty = appId !== s.facebookAppId || secret !== s.facebookAppSecret;
+  const appSaved = !!s.facebookAppId && !!s.facebookAppSecret;
+
+  const summary = !s.streamFacebookEnabled
+    ? { text: 'Off', tone: 'off' as const }
+    : fb?.problem
+      ? { text: 'Facebook no longer accepts the connection: connect again', tone: 'bad' as const }
+      : fb?.connected
+      ? { text: `Linked to “${fb.pageName ?? 'your Page'}” · goes live by itself`, tone: 'ok' as const }
+      : s.streamFacebookKey
+        ? { text: 'Stream key saved · press Go live in Live Producer each time', tone: 'ok' as const }
+        : { text: 'Not set up yet', tone: 'bad' as const };
+
+  return (
+    <CollapsibleCard title="Facebook Page" summary={summary.text} tone={summary.tone}>
+      <Field label="Stream to Facebook">
+        <Toggle value={s.streamFacebookEnabled} onChange={(v) => save({ streamFacebookEnabled: v })} />
+      </Field>
+
+      <div className="flex flex-col gap-3 rounded-md border border-theme-border/10 p-3">
+        <span className="text-sm font-medium text-theme-text/90">Facebook Page</span>
+        {fb?.connected ? (
+          <>
+            <div className="flex flex-wrap items-center gap-3 text-sm">
+              <span className="text-emerald-400">● Connected to the Page “{fb.pageName}”</span>
+              <button
+                type="button"
+                onClick={() => disconnectM.mutate()}
+                disabled={disconnectM.isPending}
+                className={btnSecondary}
+              >
+                Disconnect
+              </button>
+            </div>
+            <div className="text-sm text-theme-text-dim">
+              Each stream becomes a live video on the Page with the stream title (and the second line as its text),
+              and goes out as soon as the video reaches Facebook: nothing to press there. Stop ends it, and it stays on
+              the Page as a video.
+            </div>
+          </>
+        ) : (
+          <>
+            {fb?.problem && <div className="text-sm text-red-400">{fb.problem}</div>}
+            <div className="text-sm text-theme-text-dim">
+              Connect the masjid's Page so each stream goes live there by itself, with its title. You sign in with
+              your own Facebook account (the one that manages the Page). Only the Page's access is kept on the display
+              PC: it can't post to your profile, and you can remove it any time in Facebook → Settings → Business
+              integrations.
+            </div>
+            <details className="text-sm text-theme-text-dim">
+              <summary className="cursor-pointer font-medium text-theme-text/90">
+                One-time setup at Meta (about 10 minutes)
+              </summary>
+              <ol className="mt-2 list-decimal space-y-1.5 pl-5">
+                <li>
+                  Open developers.facebook.com and log in with your Facebook account (the one that manages the Page).
+                  If asked, register as a developer.
+                </li>
+                <li>
+                  My Apps → <b>Create app</b>. Name it (e.g. “Masjid Stream”; Meta doesn't allow “Facebook” or “FB” in
+                  the name) → Next. Use cases: <b>Other</b> (at the bottom) → Next. App type: <b>Business</b> → Next.
+                  Business portfolio: <b>I don't want to connect a business portfolio yet</b> → Create app.
+                </li>
+                <li>
+                  App settings → <b>Basic</b>: copy the <b>App ID</b> and <b>App secret</b> into the boxes below and
+                  Save. On Meta's page, also fill in a <b>Privacy policy URL</b> (any page of the masjid's website) and a{' '}
+                  <b>Category</b>, then Save changes.
+                </li>
+                <li>
+                  Switch <b>App mode</b> (top of the app's page) from Development to <b>Live</b>. Until then, only you
+                  would see the live videos. If Meta asks for more first (an icon, a data deletion URL), add them on
+                  the same Basic page; the privacy page's address works for the data deletion URL.
+                </li>
+                <li>
+                  Open <b>Graph API Explorer</b> (developers.facebook.com/tools/explorer). Meta App: your app. User or
+                  Page: <b>Get User Access Token</b>. Add the permissions pages_show_list, pages_read_engagement,
+                  pages_manage_posts, and publish_video if it's in the list. Press <b>Generate Access Token</b>,
+                  continue as yourself, choose the masjid's Page, and save.
+                </li>
+                <li>
+                  Copy the token (it starts with EAA), paste it below and press Connect. That token only lasts an hour
+                  or two: the display PC swaps it right away for the Page's own token, which doesn't expire.
+                </li>
+                <li>
+                  Facebook only lets apps go live on a Page with at least 100 followers, from an account that's at
+                  least 60 days old.
+                </li>
+              </ol>
+            </details>
+            <div className="grid gap-3 md:grid-cols-2">
+              <Field label="App ID">
+                <input
+                  className={cn(inputCls, 'font-mono text-xs')}
+                  value={appId}
+                  autoComplete="off"
+                  onChange={(e) => setAppId(e.target.value)}
+                />
+              </Field>
+              <div className="flex flex-col gap-1.5">
+                <span className="text-sm font-medium text-theme-text-dim">App secret</span>
+                <div className="flex gap-2">
+                  <input
+                    className={cn(inputCls, 'flex-1 font-mono text-xs')}
+                    type={showSecret ? 'text' : 'password'}
+                    value={secret}
+                    autoComplete="off"
+                    onChange={(e) => setSecret(e.target.value)}
+                    aria-label="App secret"
+                  />
+                  <button type="button" onClick={() => setShowSecret((v) => !v)} className={btnSecondary}>
+                    {showSecret ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div>
+              <button
+                type="button"
+                onClick={() => saveAppM.mutate()}
+                disabled={!appDirty || saveAppM.isPending}
+                className={btnSecondary}
+              >
+                Save
+              </button>
+            </div>
+            <Field label="Access token from the Graph API Explorer">
+              <textarea
+                className={cn(inputCls, 'h-20 font-mono text-xs')}
+                value={token}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={appSaved ? 'EAA…' : 'Save the App ID and App secret first'}
+                disabled={!appSaved || appDirty}
+                onChange={(e) => setToken(e.target.value)}
+              />
+            </Field>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => connectM.mutate()}
+                disabled={!appSaved || appDirty || !token.trim() || connectM.isPending}
+                className={btnPrimary}
+              >
+                {connectM.isPending ? 'Connecting…' : fb?.problem ? 'Connect again' : 'Connect Facebook Page'}
+              </button>
+            </div>
+            {pages && (
+              <div className="flex flex-col gap-2 rounded-md bg-theme-bg/60 p-3 text-sm text-theme-text-dim">
+                <span>You manage more than one Page. Which one should the stream go to?</span>
+                <div className="flex flex-wrap gap-2">
+                  {pages.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => chooseM.mutate(p.id)}
+                      disabled={chooseM.isPending}
+                      className={btnSecondary}
+                    >
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+        {result && <span className={resultCls(result)}>{result}</span>}
+      </div>
+
+      <details className="flex flex-col gap-3" open={!fb?.connected && !!s.streamFacebookKey}>
+        <summary className="cursor-pointer text-sm font-medium text-theme-text/90">
+          {fb?.connected ? 'Stream key (only used if creating the live video fails)' : 'Or use a stream key instead'}
+        </summary>
+        <div className="mt-3 flex flex-col gap-3">
+          <div className="text-xs text-theme-text-dim/70">
+            facebook.com/live/producer → choose your Page → Streaming software. Turn on “Persistent stream key” under
+            Advanced settings so the key stays the same, then copy the Server URL and Stream key below.{' '}
+            <b>With a key, Facebook doesn't publish by itself:</b> each time, once the stream has started, open Live
+            Producer (the preview appears there within a minute) and press <b>Go live</b>. The post's title is set
+            there too.
+          </div>
+          <StreamKeyFields s={s} urlKey="streamFacebookUrl" keyKey="streamFacebookKey" />
         </div>
       </details>
     </CollapsibleCard>

@@ -173,6 +173,24 @@ export type StreamStatus = {
       startingSince?: number;
     };
   };
+  facebook: {
+    /** The masjid's Page is connected (each stream becomes a live video on it). */
+    connected: boolean;
+    pageName?: string;
+    connectedAt?: number;
+    problem?: string;
+    /** This stream went to a live video made through the connection (not the stream key). */
+    viaPage?: boolean;
+    note?: string;
+    /** Facebook's own view of the live video, while we're sending to it. */
+    health?: {
+      /** UNPUBLISHED (not out yet), LIVE, LIVE_STOPPED (no video arriving), VOD / PROCESSING (ended)… */
+      status?: string;
+      error?: string;
+      checkedAt: number;
+      startingSince?: number;
+    };
+  };
   /** Whether FFmpeg (the streaming engine) runs on the display PC; null while first checked. */
   engine: { ok: boolean; version?: string; error?: string } | null;
   schedule: {

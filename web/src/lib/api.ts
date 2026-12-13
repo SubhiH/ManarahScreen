@@ -67,6 +67,8 @@ export const api = {
         streamYoutubePrivacy: 'public' | 'unlisted' | 'private';
         youtubeClientId: string;
         youtubeClientSecret: string;
+        facebookAppId: string;
+        facebookAppSecret: string;
       }
     >('/api/admin/settings'),
   adminPutSettings: (patch: Record<string, unknown>) =>
@@ -161,6 +163,18 @@ export const api = {
       body: JSON.stringify({ url }),
     }),
   adminYoutubeDisconnect: () => j<{ ok: true }>('/api/admin/youtube/disconnect', { method: 'POST' }),
+  adminFacebookConnect: (token: string) =>
+    j<{ connected: true; pageName: string } | { choose: { id: string; name: string }[] }>(
+      '/api/admin/facebook/connect',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) },
+    ),
+  adminFacebookChoosePage: (pageId: string) =>
+    j<{ connected: true; pageName: string }>('/api/admin/facebook/page', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pageId }),
+    }),
+  adminFacebookDisconnect: () => j<{ ok: true }>('/api/admin/facebook/disconnect', { method: 'POST' }),
   adminSlides: () => j<{ slides: UnifiedSlide[] }>('/api/admin/slides'),
   adminUpdateSlide: (
     id: string,

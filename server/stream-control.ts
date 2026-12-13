@@ -1,5 +1,15 @@
 import { DateTime } from 'luxon';
 import { cacheRead, cacheWrite, getSettings, saveSettings, SettingsShape } from './db';
+import {
+  facebookConnected,
+  facebookEndLeftover,
+  facebookEndLive,
+  facebookHealth,
+  facebookStartLive,
+  facebookStatus,
+  facebookUpdateTitle,
+  type FacebookHealth,
+} from './facebook';
 import { Streamer, StreamStatus } from './stream';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
 import {
@@ -17,10 +27,10 @@ import {
  * Go live / Stop for the stream, whoever presses it: an admin, the stream
  * schedule, or the server picking a stream back up after a restart.
  *
- * Facebook (and YouTube without a connected account) stream to a saved stream
- * key. With the YouTube account connected, each stream first creates its own
- * broadcast with the current title and the chosen privacy; Facebook doesn't
- * wait for that.
+ * With an account connected (YouTube account, Facebook Page), each stream
+ * first creates its own live video there with the current title, then sends to
+ * it; the two don't wait for each other. Without one, a platform streams to its
+ * saved stream key.
  */
 
 export const streamer = new Streamer();
@@ -36,6 +46,8 @@ const HEALTH_MS = 20_000;
 let generation = 0;
 let broadcastId: string | null = null;
 let youtubeNote: string | undefined;
+let facebookLiveId: string | null = null;
+let facebookNote: string | undefined;
 let scheduleNote: string | undefined;
 let localDisplaySeen = 0;
 let remoteDisplay: { ip: string; at: number } | null = null;
@@ -51,6 +63,16 @@ type HealthReport = YoutubeHealth & {
 let health: HealthReport | null = null;
 let healthBusy = false;
 
+/** Facebook's own view of the current live video, refreshed while we're sending to it. */
+type FacebookReport = FacebookHealth & {
+  error?: string;
+  checkedAt: number;
+  /** When Facebook first reported it as not yet published, while we were sending. */
+  startingSince?: number;
+};
+let facebookReport: FacebookReport | null = null;
+let facebookBusy = false;
+
 export type StreamOverview = StreamStatus & {
   title: string;
   subtitle: string;
@@ -58,6 +80,7 @@ export type StreamOverview = StreamStatus & {
   displayOpen: boolean;
   otherDisplay?: string;
   youtube: ReturnType<typeof youtubeStatus> & { note?: string; health?: HealthReport };
+  facebook: ReturnType<typeof facebookStatus> & { viaPage?: boolean; note?: string; health?: FacebookReport };
   /** Whether FFmpeg (the streaming engine) runs on this PC; null while first checked. */
   engine: ReturnType<Streamer['ffmpegStatus']>;
   schedule: ReturnType<typeof streamScheduleInfo> & { note?: string };
@@ -66,20 +89,30 @@ export type StreamOverview = StreamStatus & {
 /** Throws with a message for the admin when there is nowhere to stream to. */
 export function goLive(from: 'admin' | 'schedule' | 'resume') {
   const s = getSettings();
-  const facebook = s.streamFacebookEnabled && !!s.streamFacebookKey.trim();
+  const facebookApi = s.streamFacebookEnabled && facebookConnected();
+  const facebookKey = s.streamFacebookEnabled && !!s.streamFacebookKey.trim();
   const youtubeApi = s.streamYoutubeEnabled && youtubeConnected();
   const youtubeKey = s.streamYoutubeEnabled && !!s.streamYoutubeKey.trim();
-  if (!facebook && !youtubeApi && !youtubeKey) {
+  if (!facebookApi && !facebookKey && !youtubeApi && !youtubeKey) {
     throw new Error('Turn on YouTube or Facebook below and connect it (or add its stream key) first.');
   }
   endBroadcast();
   const gen = ++generation;
   youtubeNote = undefined;
+  facebookNote = undefined;
   streamer.start(s.streamQuality);
   saveSettings({ streamOn: true });
   console.log(`[stream] go live (${from}): "${s.streamTitle}"`);
 
-  if (facebook) {
+  if (facebookApi) {
+    streamer.setDestinationState(
+      'facebook',
+      'Facebook',
+      'preparing',
+      from === 'resume' ? 'Reopening the Facebook live video…' : 'Creating the Facebook live video…',
+    );
+    void prepareFacebook(gen, s, from === 'resume');
+  } else if (facebookKey) {
     streamer.setDestination({ id: 'facebook', label: 'Facebook', url: s.streamFacebookUrl, key: s.streamFacebookKey });
   }
   if (youtubeApi) {
@@ -117,6 +150,36 @@ async function prepareYoutube(gen: number, s: SettingsShape, resume: boolean) {
   }
 }
 
+async function prepareFacebook(gen: number, s: SettingsShape, resume: boolean) {
+  try {
+    const v = await facebookStartLive({
+      title: s.streamTitle,
+      description: facebookDescription(s.streamTitle, s.streamSubtitle),
+      resume,
+    });
+    if (gen !== generation) {
+      facebookEndLive(v.liveId).catch(() => {});
+      return;
+    }
+    facebookLiveId = v.liveId;
+    streamer.setDestination({ id: 'facebook', label: 'Facebook', url: v.url, key: v.key }, v.watchUrl);
+  } catch (e) {
+    if (gen !== generation) return;
+    const why = e instanceof Error ? e.message : String(e);
+    if (s.streamFacebookKey.trim()) {
+      facebookNote = `Couldn't create the live video (${why}) — streaming with the saved stream key instead, so press Go live in Live Producer.`;
+      streamer.setDestination({ id: 'facebook', label: 'Facebook', url: s.streamFacebookUrl, key: s.streamFacebookKey });
+    } else {
+      streamer.setDestinationState('facebook', 'Facebook', 'error', why);
+    }
+  }
+}
+
+/** The text of the Facebook post: the title, and the second line if there is one. */
+function facebookDescription(title: string, subtitle: string): string {
+  return [title.trim(), subtitle.trim()].filter(Boolean).join('\n');
+}
+
 export function stopStream(from: 'admin' | 'schedule') {
   generation++;
   const wasOn = streamer.isOn();
@@ -133,19 +196,35 @@ function endBroadcast() {
   if (id) {
     youtubeEndBroadcast(id).catch((e) => console.warn(`[stream] could not end the YouTube broadcast: ${e.message}`));
   }
+  const fb = facebookLiveId;
+  facebookLiveId = null;
+  facebookReport = null;
+  if (fb) {
+    facebookEndLive(fb).catch((e) => console.warn(`[stream] could not end the Facebook live video: ${e.message}`));
+  }
 }
 
-/** New title (and second line). While live, also renames the YouTube broadcast. */
+/** New title (and second line). While live, also renames the YouTube broadcast and the Facebook live video. */
 export async function setStreamTitle(title: string, subtitle: string): Promise<string | undefined> {
-  const before = getSettings().streamTitle;
+  const before = getSettings();
   saveSettings({ streamTitle: title, streamSubtitle: subtitle });
-  if (!broadcastId || !streamer.isOn() || title === before) return undefined;
-  try {
-    await youtubeUpdateTitle(broadcastId, title);
-    return undefined;
-  } catch (e) {
-    return `Saved, but the YouTube title didn't change: ${e instanceof Error ? e.message : e}`;
+  if (!streamer.isOn()) return undefined;
+  const problems: string[] = [];
+  if (broadcastId && title !== before.streamTitle) {
+    try {
+      await youtubeUpdateTitle(broadcastId, title);
+    } catch (e) {
+      problems.push(`the YouTube title didn't change: ${e instanceof Error ? e.message : e}`);
+    }
   }
+  if (facebookLiveId && (title !== before.streamTitle || subtitle !== before.streamSubtitle)) {
+    try {
+      await facebookUpdateTitle(facebookLiveId, title, facebookDescription(title, subtitle));
+    } catch (e) {
+      problems.push(`the Facebook title didn't change: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+  return problems.length ? `Saved, but ${problems.join('; ')}` : undefined;
 }
 
 /**
@@ -182,6 +261,45 @@ async function checkYoutubeHealth() {
   }
 }
 
+/** Like checkYoutubeHealth, for the Facebook live video (one API call every 20s). */
+async function checkFacebookHealth() {
+  const id = facebookLiveId;
+  const sending = streamer.status().destinations.some((d) => d.id === 'facebook' && d.state === 'live');
+  if (!id || !sending) {
+    facebookReport = null;
+    return;
+  }
+  if (facebookBusy || (facebookReport && Date.now() - facebookReport.checkedAt < HEALTH_MS)) return;
+  facebookBusy = true;
+  const gen = generation;
+  try {
+    let report: FacebookReport;
+    try {
+      report = { ...(await facebookHealth(id)), checkedAt: Date.now() };
+    } catch (e) {
+      report = { error: e instanceof Error ? e.message : String(e), checkedAt: Date.now() };
+    }
+    if (gen !== generation || facebookLiveId !== id) return;
+    report.startingSince =
+      report.status === 'UNPUBLISHED' ? (facebookReport?.startingSince ?? report.checkedAt) : undefined;
+    if (report.status !== facebookReport?.status && report.status) {
+      console.log(`[stream] Facebook says the live video is ${report.status}`);
+    }
+    facebookReport = report;
+  } finally {
+    facebookBusy = false;
+  }
+}
+
+/** Whether the stream is using (or setting up) a Facebook live video made through the connection. */
+export function facebookLiveInUse(): boolean {
+  return (
+    streamer.isOn() &&
+    (facebookLiveId !== null ||
+      streamer.status().destinations.some((d) => d.id === 'facebook' && d.state === 'preparing'))
+  );
+}
+
 /* ---------- which display is sending ---------- */
 
 export function noteDisplay(local: boolean, ip: string) {
@@ -199,6 +317,12 @@ export function streamOverview(): StreamOverview {
     displayOpen: now - localDisplaySeen < DISPLAY_SEEN_MS,
     otherDisplay: remoteDisplay && now - remoteDisplay.at < DISPLAY_SEEN_MS ? remoteDisplay.ip : undefined,
     youtube: { ...youtubeStatus(), note: youtubeNote, health: health ?? undefined },
+    facebook: {
+      ...facebookStatus(),
+      viaPage: facebookLiveId !== null || undefined,
+      note: facebookNote,
+      health: facebookReport ?? undefined,
+    },
     engine: streamer.ffmpegStatus(),
     schedule: { ...streamScheduleInfo(s, DateTime.now().setZone(s.timezone)), note: scheduleNote },
   };
@@ -267,6 +391,7 @@ export function startStreamControl() {
     }
   } else {
     youtubeEndLeftover().catch(() => {});
+    facebookEndLeftover().catch(() => {});
   }
   const tick = () => {
     try {
@@ -275,6 +400,7 @@ export function startStreamControl() {
       console.error('[stream-schedule] tick failed', e);
     }
     void checkYoutubeHealth();
+    void checkFacebookHealth();
   };
   tick();
   timer = setInterval(tick, TICK_MS);

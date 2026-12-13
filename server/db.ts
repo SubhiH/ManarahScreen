@@ -140,6 +140,8 @@ export type SettingsShape = {
   streamYoutubePrivacy: 'public' | 'unlisted' | 'private'; // when the YouTube account is connected
   youtubeClientId: string;          // Google Cloud OAuth client (Desktop app)
   youtubeClientSecret: string;      // secret: never sent to the display
+  facebookAppId: string;            // Meta app used to connect the Facebook Page (server/facebook.ts)
+  facebookAppSecret: string;        // secret: never sent to the display
 };
 
 export const DEFAULT_SETTINGS: SettingsShape = {
@@ -210,6 +212,8 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   streamYoutubePrivacy: 'unlisted',
   youtubeClientId: '',
   youtubeClientSecret: '',
+  facebookAppId: '',
+  facebookAppSecret: '',
 };
 
 const getStmt = db.prepare('SELECT value FROM settings WHERE key = ?');

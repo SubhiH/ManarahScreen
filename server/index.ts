@@ -42,6 +42,7 @@ import {
 } from './live-switch';
 import { recordSound, SOUND_STATUSES, SoundStatus, soundDisplays } from './sound';
 import {
+  facebookLiveInUse,
   goLive,
   noteDisplay,
   rebaselineStreamSchedule,
@@ -62,6 +63,7 @@ import {
   wantPreview,
 } from './stream-preview';
 import { youtubeAuthUrl, youtubeDisconnect, youtubeFinishAuth } from './youtube';
+import { facebookChoosePage, facebookConnectWithToken, facebookDisconnect, FacebookError } from './facebook';
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -83,6 +85,8 @@ app.get('/api/settings/public', (_req, res) => {
     streamFacebookKey,
     youtubeClientId,
     youtubeClientSecret,
+    facebookAppId,
+    facebookAppSecret,
     ...publicBits
   } = s;
   res.json({
@@ -576,7 +580,7 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     res.status(400).json({ error: 'streamYoutubePrivacy must be public, unlisted or private' });
     return;
   }
-  for (const key of ['youtubeClientId', 'youtubeClientSecret'] as const) {
+  for (const key of ['youtubeClientId', 'youtubeClientSecret', 'facebookAppId', 'facebookAppSecret'] as const) {
     if (body[key] === undefined) continue;
     const v = String(body[key]).trim();
     if (/\s/.test(v) || v.length > 300) {
@@ -846,6 +850,48 @@ app.post('/api/admin/youtube/finish', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/youtube/disconnect', requireAdmin, (_req, res) => {
   youtubeDisconnect();
+  res.json({ ok: true });
+});
+
+// Facebook Page: the admin pastes a user token from Meta's Graph API Explorer;
+// the server keeps only the Page's own token (server/facebook.ts).
+app.post('/api/admin/facebook/connect', requireAdmin, async (req, res) => {
+  if (facebookLiveInUse()) {
+    res.status(409).json({ error: 'Stop the stream before changing the Facebook connection.' });
+    return;
+  }
+  const token = String(req.body?.token ?? '');
+  if (token.length > 2000) {
+    res.status(400).json({ error: 'That is too long to be an access token.' });
+    return;
+  }
+  try {
+    res.json(await facebookConnectWithToken(token));
+  } catch (error) {
+    const known = error instanceof FacebookError;
+    if (!known) console.error('[facebook] connect failed', error);
+    res.status(400).json({ error: known ? error.message : 'Connecting to Facebook failed.' });
+  }
+});
+
+app.post('/api/admin/facebook/page', requireAdmin, (req, res) => {
+  if (facebookLiveInUse()) {
+    res.status(409).json({ error: 'Stop the stream before changing the Facebook connection.' });
+    return;
+  }
+  try {
+    res.json({ connected: true, ...facebookChoosePage(String(req.body?.pageId ?? '')) });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+  }
+});
+
+app.post('/api/admin/facebook/disconnect', requireAdmin, (_req, res) => {
+  if (facebookLiveInUse()) {
+    res.status(409).json({ error: 'Stop the stream before disconnecting Facebook.' });
+    return;
+  }
+  facebookDisconnect();
   res.json({ ok: true });
 });
 

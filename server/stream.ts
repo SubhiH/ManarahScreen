@@ -111,7 +111,10 @@ export function resolveFfmpeg(): string {
 /** Joins a server URL and a stream key the way the platforms expect. */
 export function ingestUrl(url: string, key: string): string {
   const base = url.trim();
-  return base.endsWith('/') ? `${base}${key.trim()}` : `${base}/${key.trim()}`;
+  const k = key.trim();
+  // A full address with the key already in it (Facebook's stream URL, if it can't be split).
+  if (!k) return base;
+  return base.endsWith('/') ? `${base}${k}` : `${base}/${k}`;
 }
 
 type Pusher = {

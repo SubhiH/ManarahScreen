@@ -51,7 +51,7 @@ How it works: the display page (open in Chrome **on the display PC**, at `http:/
 ### Setup, once
 
 1. `npm install` on the display PC (downloads FFmpeg via `ffmpeg-static`).
-2. **Facebook Page** (optional): facebook.com/live/producer → your Page → Streaming software → Advanced settings → turn on *Persistent stream key*. Paste the server URL and stream key into Admin → Live Stream → Facebook Page.
+2. **Facebook Page** (optional): connect the Page so each stream goes live on it by itself (below). Or use a stream key: facebook.com/live/producer → your Page → Streaming software → Advanced settings → turn on *Persistent stream key*, and paste the server URL and stream key into Admin → Live Stream → Facebook Page. With a key, someone has to press Go live in Live Producer every time.
 3. **YouTube** (optional): either paste the stream key from YouTube Studio (title and privacy then come from YouTube Studio), or connect the YouTube account so Admin chooses them (below).
 4. Under *Stream picture*, upload the logo and pick the banner style (Classic, or Rounded like a name tag) and colour. The live preview beside them shows what viewers will see.
 
@@ -70,30 +70,46 @@ With the account connected, every stream becomes its own YouTube video with the 
 
 Each stream uses about 150 of the 10,000 free daily API units. If creating the broadcast fails and a stream key is saved, YouTube falls back to the key and Admin says why.
 
+### Connect Facebook (goes live on the Page by itself, with the title)
+
+With the Page connected, every stream becomes its own live video on the Page with the stream title (the second line becomes the post's text). Facebook publishes it as soon as the video arrives, so there's nothing to press in Facebook. Stop ends it, and it stays on the Page as a video. A stream that never received video is deleted.
+
+You log in with your own Facebook account, the one that manages the Page. The display PC keeps only the Page's own access token, in `data/app.db`. It can act only as the Page, can't post to your profile, and doesn't expire. Remove it any time in Facebook → Settings → Business integrations, or with Disconnect in Admin.
+
+1. developers.facebook.com, logged in with your Facebook account (the one that manages the Page). Register as a developer if asked.
+2. My Apps → **Create app**. Name it (e.g. "Masjid Stream"; "Facebook" and "FB" aren't allowed in the name) → Next. Use cases: **Other** → Next. App type: **Business** → Next. Business portfolio: *I don't want to connect a business portfolio yet* → Create app.
+3. App settings → **Basic**: paste the **App ID** and **App secret** into Admin → Live Stream → Facebook Page and press Save. On Meta's page, fill in a **Privacy policy URL** (any page of the masjid's website) and a **Category**, then Save changes.
+4. Switch **App mode** from Development to **Live**. In Development mode only you would see the live videos. If Meta asks for more first (an icon, a data deletion URL), add them on the same Basic page.
+5. **Graph API Explorer** (developers.facebook.com/tools/explorer): *Meta App* = your app, *User or Page* = **Get User Access Token**. Add `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`, and `publish_video` if it's offered. Press **Generate Access Token**, continue as yourself and choose the masjid's Page.
+6. Copy the token (starts with `EAA`) into Admin and press **Connect Facebook Page**. That token lasts only an hour or two; the server swaps it straight away for the Page's own token. If you manage several Pages, Admin asks which one.
+7. Facebook only lets apps go live on a Page with at least 100 followers, from an account at least 60 days old.
+
+If creating the live video fails and a stream key is saved, Facebook falls back to the key (press Go live in Live Producer) and Admin says why. If Facebook stops accepting the connection (password changed, access removed), Admin says so; connect again with a new token.
+
 ### Going live
 
-- **By hand:** set the title (and an optional second line, e.g. the speaker) and press **Go live**. Saving a new title while live changes the banner within seconds, and also renames the YouTube video when the account is connected. Press **Stop stream** when done.
+- **By hand:** set the title (and an optional second line, e.g. the speaker) and press **Go live**. Saving a new title while live changes the banner within seconds, and also renames the YouTube video and the Facebook live video when they're connected. Press **Stop stream** when done.
 - **On a schedule:** under *Stream schedule*, add slots that repeat every week (e.g. Friday 12:15–13:00) or happen on one date, each with its own title. At the start of a slot the stream goes live with that title; at the end it stops. Go live and Stop still work in between. Back-to-back or overlapping slots run as one stream, and the title follows the newest slot.
 
 ### Checks
 
 Under the Go live button:
 
-- **Before going live:** whether the display page is open on the display PC, YouTube is linked (and which channel and privacy), Facebook has a stream key, and FFmpeg can run.
+- **Before going live:** whether the display page is open on the display PC, YouTube is linked (and which channel and privacy), the Facebook Page is linked (or has a stream key), and FFmpeg can run.
 - **Stream picture:** a preview of exactly what goes out (camera, title banner, logo), refreshed every second, with the mic's level. It shows whenever the Live Stream tab is open: before going live the display PC opens the camera just for it, and while live it shows the stream itself.
 - **While live:**
   - **Video:** coming in from the display, with its frame rate.
   - **Sound:** the mic's level, as a meter. The row turns amber after 20 seconds of quiet. That's normal between talks; if someone is speaking, check the mic and the mixer.
-  - **Facebook:** whether Facebook accepted the video.
+  - **Facebook:** with the Page connected, Admin asks Facebook every 20 seconds whether the live video is on the Page. It flags one that hasn't appeared after 90 seconds, or one ended on Facebook. With a stream key, it shows whether Facebook accepted the video, with a link to Live Producer.
   - **YouTube:** with the account connected, Admin asks YouTube itself every 20 seconds whether the broadcast is on air and how good the signal is, and shows any problem YouTube reports. That includes a broadcast ended in YouTube Studio, or one that hasn't started after 90 seconds.
 
 ### Notes
 
 - Upload needed: roughly 7 Mbit/s at 720p or 10 Mbit/s at 1080p for both platforms (one copy each).
-- If the server restarts while streaming, it resumes on its own (on the same YouTube video when the account is connected).
+- If the server restarts while streaming, it resumes on its own (on the same YouTube video and Facebook live video when they're connected).
 - If the display has no microphone, the stream carries silence (platforms expect a sound track) and the Sound check says so.
 - If the camera or recording freezes, the display restarts the recording by itself within about 10 seconds.
-- With a stream key, Facebook doesn't publish by itself: every time, once the stream is running, press **Go live** in Facebook Live Producer (the preview appears there within a minute). The post's title is set there too.
+- With a stream key (Page not connected), Facebook doesn't publish by itself: every time, once the stream is running, press **Go live** in Facebook Live Producer (the preview appears there within a minute). The post's title is set there too.
 - With a YouTube stream key (account not connected), YouTube reuses the title, description and thumbnail of the last stream; change them in YouTube Studio, or connect the account so each stream gets the title set in Admin.
 - Troubleshooting on the display PC: in Chrome's DevTools console, `__manarahStream` shows recordings, frames and recent restarts.
 
