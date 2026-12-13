@@ -33,7 +33,13 @@ import {
  * saved stream key.
  */
 
-export const streamer = new Streamer();
+/** The upload here, as measured the last time it couldn't keep up, so the next stream starts at a quality that fits. */
+const UPLOAD_KEY = 'stream:upload';
+type UploadMeasure = { kbps: number; at: number };
+
+export const streamer = new Streamer({
+  onUploadMeasured: (kbps) => cacheWrite<UploadMeasure>(UPLOAD_KEY, { kbps, at: Date.now() }),
+});
 
 const APPLIED_KEY = 'stream-schedule:applied-edge';
 const TICK_MS = 5_000;
@@ -100,7 +106,7 @@ export function goLive(from: 'admin' | 'schedule' | 'resume') {
   const gen = ++generation;
   youtubeNote = undefined;
   facebookNote = undefined;
-  streamer.start(s.streamQuality);
+  streamer.start(s.streamQuality, cacheRead<UploadMeasure | null>(UPLOAD_KEY)?.value?.kbps);
   saveSettings({ streamOn: true });
   console.log(`[stream] go live (${from}): "${s.streamTitle}"`);
 
@@ -300,6 +306,12 @@ export function facebookLiveInUse(): boolean {
   );
 }
 
+/** Admin: forget the measured upload, so the next stream starts at the chosen quality again. */
+export function forgetUpload() {
+  cacheWrite(UPLOAD_KEY, null);
+  streamer.forgetUpload();
+}
+
 /* ---------- which display is sending ---------- */
 
 export function noteDisplay(local: boolean, ip: string) {
@@ -310,8 +322,10 @@ export function noteDisplay(local: boolean, ip: string) {
 export function streamOverview(): StreamOverview {
   const s = getSettings();
   const now = Date.now();
+  const status = streamer.status();
   return {
-    ...streamer.status(),
+    ...status,
+    uploadKbps: status.uploadKbps ?? cacheRead<UploadMeasure | null>(UPLOAD_KEY)?.value?.kbps,
     title: s.streamTitle,
     subtitle: s.streamSubtitle,
     displayOpen: now - localDisplaySeen < DISPLAY_SEEN_MS,

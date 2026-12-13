@@ -139,6 +139,10 @@ export type StreamDestinationStatus = {
   message?: string;
   liveSince?: number;
   watchUrl?: string;
+  /** While live: seconds of video waiting to upload to it. */
+  behind?: number;
+  /** While live: how fast its copy really goes out, kbit/s. */
+  sendKbps?: number;
 };
 
 /** Keep in sync with StreamOverview in server/stream-control.ts. */
@@ -151,6 +155,10 @@ export type StreamStatus = {
   /** The mic: loudest level in the last second (dBFS) and seconds it has been quiet. */
   sound?: { level: number; quietFor: number };
   encoder: { running: boolean; fps?: number; speed?: string; error?: string };
+  /** What goes out to each platform while on; `reduced` = lowered to fit the upload. */
+  quality?: { height: number; videoKbps: number; reduced: boolean; changing: boolean; floor: boolean };
+  /** The upload here as last measured when it couldn't keep up (kbit/s in total). */
+  uploadKbps?: number;
   destinations: StreamDestinationStatus[];
   ffmpeg: string;
   title: string;

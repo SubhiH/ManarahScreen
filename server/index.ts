@@ -43,6 +43,7 @@ import {
 import { recordSound, SOUND_STATUSES, SoundStatus, soundDisplays } from './sound';
 import {
   facebookLiveInUse,
+  forgetUpload,
   goLive,
   noteDisplay,
   rebaselineStreamSchedule,
@@ -241,7 +242,7 @@ app.post(
       body,
     );
     if (!r.ok) {
-      res.status(409).json({ error: r.reason, on: streamer.isOn(), busy: !!r.busy });
+      res.status(409).json({ error: r.reason, on: streamer.isOn(), busy: !!r.busy, newRecording: !!r.newRecording });
       return;
     }
     res.json({ ok: true });
@@ -851,6 +852,11 @@ app.post('/api/admin/youtube/finish', requireAdmin, async (req, res) => {
 app.post('/api/admin/youtube/disconnect', requireAdmin, (_req, res) => {
   youtubeDisconnect();
   res.json({ ok: true });
+});
+
+app.post('/api/admin/stream/upload-reset', requireAdmin, (_req, res) => {
+  forgetUpload();
+  res.json(streamOverview());
 });
 
 // Facebook Page: the admin pastes a user token from Meta's Graph API Explorer;

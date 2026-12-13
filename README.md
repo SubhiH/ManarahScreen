@@ -80,7 +80,7 @@ You log in with your own Facebook account, the one that manages the Page. The di
 2. My Apps → **Create app**. Name it (e.g. "Masjid Stream"; "Facebook" and "FB" aren't allowed in the name) → Next. Use cases: **Other** → Next. App type: **Business** → Next. Business portfolio: *I don't want to connect a business portfolio yet* → Create app.
 3. App settings → **Basic**: paste the **App ID** and **App secret** into Admin → Live Stream → Facebook Page and press Save. On Meta's page, fill in a **Privacy policy URL** (any page of the masjid's website) and a **Category**, then Save changes.
 4. Switch **App mode** from Development to **Live**. In Development mode only you would see the live videos. If Meta asks for more first (an icon, a data deletion URL), add them on the same Basic page.
-5. **Graph API Explorer** (developers.facebook.com/tools/explorer): *Meta App* = your app, *User or Page* = **Get User Access Token**. Add `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`, and `publish_video` if it's offered. Press **Generate Access Token**, continue as yourself and choose the masjid's Page.
+5. **Graph API Explorer** (developers.facebook.com/tools/explorer): *Meta App* = your app, *User or Page* = **Get User Access Token**. Add `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`, `business_management` (needed when a business portfolio owns the Page), and `publish_video` if it's offered. Press **Generate Access Token**, continue as yourself and tick the masjid's Page (and its business, if asked).
 6. Copy the token (starts with `EAA`) into Admin and press **Connect Facebook Page**. That token lasts only an hour or two; the server swaps it straight away for the Page's own token. If you manage several Pages, Admin asks which one.
 7. Facebook only lets apps go live on a Page with at least 100 followers, from an account at least 60 days old.
 
@@ -99,13 +99,14 @@ Under the Go live button:
 - **Stream picture:** a preview of exactly what goes out (camera, title banner, logo), refreshed every second, with the mic's level. It shows whenever the Live Stream tab is open: before going live the display PC opens the camera just for it, and while live it shows the stream itself.
 - **While live:**
   - **Video:** coming in from the display, with its frame rate.
+  - **Upload:** whether the internet upload keeps up with every platform, and at what quality.
   - **Sound:** the mic's level, as a meter. The row turns amber after 20 seconds of quiet. That's normal between talks; if someone is speaking, check the mic and the mixer.
   - **Facebook:** with the Page connected, Admin asks Facebook every 20 seconds whether the live video is on the Page. It flags one that hasn't appeared after 90 seconds, or one ended on Facebook. With a stream key, it shows whether Facebook accepted the video, with a link to Live Producer.
   - **YouTube:** with the account connected, Admin asks YouTube itself every 20 seconds whether the broadcast is on air and how good the signal is, and shows any problem YouTube reports. That includes a broadcast ended in YouTube Studio, or one that hasn't started after 90 seconds.
 
 ### Notes
 
-- Upload needed: roughly 7 Mbit/s at 720p or 10 Mbit/s at 1080p for both platforms (one copy each).
+- Upload: the display PC sends one copy per platform, about 3.5 Mbit/s each at 720p (5 at 1080p). If the upload here can't keep up (a platform falls about 8 seconds behind), the quality steps down to fit what it manages, with a pause of a few seconds for viewers. The **Upload** check shows this. The measured upload is remembered, so the next stream starts at a quality that fits; after a stream that keeps up for 10 minutes, the next one tries a step higher. *Quality* → **Start at full quality next time** forgets it.
 - If the server restarts while streaming, it resumes on its own (on the same YouTube video and Facebook live video when they're connected).
 - If the display has no microphone, the stream carries silence (platforms expect a sound track) and the Sound check says so.
 - If the camera or recording freezes, the display restarts the recording by itself within about 10 seconds.

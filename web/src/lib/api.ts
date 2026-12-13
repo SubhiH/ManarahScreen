@@ -163,6 +163,7 @@ export const api = {
       body: JSON.stringify({ url }),
     }),
   adminYoutubeDisconnect: () => j<{ ok: true }>('/api/admin/youtube/disconnect', { method: 'POST' }),
+  adminStreamUploadReset: () => j<StreamStatus>('/api/admin/stream/upload-reset', { method: 'POST' }),
   adminFacebookConnect: (token: string) =>
     j<{ connected: true; pageName: string } | { choose: { id: string; name: string }[] }>(
       '/api/admin/facebook/connect',

@@ -758,10 +758,13 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
       <YoutubeCard s={s} save={save} st={st} />
       <FacebookCard s={s} save={save} st={st} />
 
-      <CollapsibleCard title="Quality" summary={s.streamQuality}>
+      <CollapsibleCard
+        title="Quality"
+        summary={st?.uploadKbps ? `${s.streamQuality} at most · upload here about ${fmtMbps(st.uploadKbps)}` : s.streamQuality}
+      >
         <Field
           label="Resolution"
-          hint="The display PC uploads one copy per platform. 720p needs about 7 Mbit/s of upload for both, 1080p about 10 Mbit/s. Applies the next time the stream starts."
+          hint="The best quality to send. The display PC uploads one copy per platform: 720p needs about 3.5 Mbit/s of upload for each, 1080p about 5. If the upload here can't keep up, the quality is lowered automatically. Applies the next time the stream starts."
         >
           <div className="flex gap-2">
             {(['720p', '1080p'] as const).map((q) => (
@@ -781,8 +784,31 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
             ))}
           </div>
         </Field>
+        {st?.uploadKbps !== undefined && <UploadMemory kbps={st.uploadKbps} />}
       </CollapsibleCard>
     </>
+  );
+}
+
+/** The upload measured during an earlier stream, which sets where the next one starts. */
+function UploadMemory({ kbps }: { kbps: number }) {
+  const qc = useQueryClient();
+  const resetM = useMutation({
+    mutationFn: () => api.adminStreamUploadReset(),
+    onSuccess: (next) => qc.setQueryData(['admin-stream'], next),
+  });
+  return (
+    <div className="flex flex-col gap-2 rounded-md bg-theme-bg/60 p-3 text-sm text-theme-text-dim">
+      <span>
+        A stream here couldn't keep up, and the upload measured about <b>{fmtMbps(kbps)}</b> in total. Streams now
+        start at a quality that fits it. After a stream that keeps up for 10 minutes, the next one tries a step higher.
+      </span>
+      <div>
+        <button type="button" onClick={() => resetM.mutate()} disabled={resetM.isPending} className={btnSecondary}>
+          Start at full quality next time
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -966,8 +992,9 @@ function LiveChecks({ st }: { st: StreamStatus }) {
       )}
       {st.receiving && st.sourceError && <span className="text-xs text-amber-400">{st.sourceError}</span>}
       {st.receiving && <SoundCheck st={st} />}
+      {st.receiving && <UploadCheck st={st} />}
       {st.destinations.map((d) => {
-        const c = destinationCheck(d, st);
+        const c = lagging(destinationCheck(d, st), d);
         // With a stream key, someone has to publish it in Live Producer.
         const producer = d.id === 'facebook' && d.state === 'live' && !st.facebook.viaPage;
         return (
@@ -1029,6 +1056,62 @@ function SoundCheck({ st }: { st: StreamStatus }) {
       <LevelBar level={snd.level} quiet={quiet} />
     </StatusRow>
   );
+}
+
+/** A platform this many seconds behind gets flagged (the server lowers the quality at 8). */
+const BEHIND_WARN_SECONDS = 4;
+
+function fmtMbps(kbps: number): string {
+  return `${(kbps / 1000).toFixed(1)} Mbit/s`;
+}
+
+/** Is the internet upload keeping up with every platform's copy, and at what quality? */
+function UploadCheck({ st }: { st: StreamStatus }) {
+  const q = st.quality;
+  if (!q) return null;
+  const live = st.destinations.filter((d) => d.state === 'live');
+  const behind = Math.max(0, ...live.map((d) => d.behind ?? 0));
+  const what = `${q.height}p, ${fmtMbps(q.videoKbps)}${live.length > 1 ? ' to each platform' : ''}`;
+  if (q.changing) {
+    return (
+      <StatusRow
+        tone="wait"
+        label="Upload"
+        text="Too slow for this quality: switching to a lower one (viewers see a pause of a few seconds)…"
+      />
+    );
+  }
+  if (behind >= BEHIND_WARN_SECONDS) {
+    return q.floor ? (
+      <StatusRow
+        tone="bad"
+        label="Upload"
+        text={`The internet upload here is too slow even at the lowest quality (${behind}s behind). Turn off one platform, or check the internet connection.`}
+      />
+    ) : (
+      <StatusRow
+        tone="wait"
+        label="Upload"
+        text={`Falling behind by ${behind}s at ${what}. If it doesn't catch up, the quality is lowered automatically.`}
+      />
+    );
+  }
+  if (q.reduced) {
+    return (
+      <StatusRow
+        tone="ok"
+        label="Upload"
+        text={`Keeping up · ${what}. Lowered to fit this internet's upload${st.uploadKbps ? ` (about ${fmtMbps(st.uploadKbps)} in total)` : ''}.`}
+      />
+    );
+  }
+  return <StatusRow tone="ok" label="Upload" text={`Keeping up · ${what}`} />;
+}
+
+/** A platform whose copy is waiting on the upload. */
+function lagging(c: Check, d: StreamDestinationStatus): Check {
+  if (d.state !== 'live' || (d.behind ?? 0) < BEHIND_WARN_SECONDS) return c;
+  return { tone: c.tone === 'bad' ? 'bad' : 'wait', text: `${c.text} · ${d.behind}s behind (slow upload)` };
 }
 
 /** After this long sending without YouTube starting the broadcast, say so. */
@@ -2051,8 +2134,9 @@ function FacebookCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: St
                 <li>
                   Open <b>Graph API Explorer</b> (developers.facebook.com/tools/explorer). Meta App: your app. User or
                   Page: <b>Get User Access Token</b>. Add the permissions pages_show_list, pages_read_engagement,
-                  pages_manage_posts, and publish_video if it's in the list. Press <b>Generate Access Token</b>,
-                  continue as yourself, choose the masjid's Page, and save.
+                  pages_manage_posts, business_management, and publish_video if it's in the list. Press{' '}
+                  <b>Generate Access Token</b>, continue as yourself, tick the masjid's Page (and its business, if
+                  asked), and save.
                 </li>
                 <li>
                   Copy the token (it starts with EAA), paste it below and press Connect. That token only lasts an hour

@@ -62,6 +62,8 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
     let generation = 0;
     let running = false;
     let recorder: MediaRecorder | null = null;
+    /** What the recorder records (camera with the overlay, and the mic), kept to start a new recording of it. */
+    let recordedStream: MediaStream | null = null;
     let tracks: MediaStreamTrack[] = [];
     let session = '';
     let seq = 0;
@@ -91,6 +93,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       queue = [];
       const r = recorder;
       recorder = null;
+      recordedStream = null;
       if (r && r.state !== 'inactive') {
         try {
           r.stop();
@@ -111,6 +114,66 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       debug.restarts = [...debug.restarts.slice(-9), `${new Date().toLocaleTimeString()} ${why}`];
       stopRecording();
       blockedUntil = Date.now() + wait;
+    };
+
+    /** Records `stream` from the start: a new session whose first piece carries the WebM header. */
+    const beginRecorder = (stream: MediaStream) => {
+      const mimeType = MIME_CANDIDATES.find((m) => MediaRecorder.isTypeSupported(m));
+      const rec = new MediaRecorder(stream, {
+        mimeType,
+        videoBitsPerSecond: 8_000_000, // only travels inside this PC; the server sets the real bitrate
+        audioBitsPerSecond: 128_000,
+      });
+      recorder = rec;
+      recordedStream = stream;
+      session = newId();
+      seq = 0;
+      queue = [];
+      const mine = session;
+      rec.ondataavailable = (e) => {
+        if (session !== mine) return;
+        debug.chunks++;
+        if (!e.data.size) {
+          debug.emptyChunks++;
+          return;
+        }
+        debug.bytes += e.data.size;
+        lastData = Date.now();
+        queue.push(e.data);
+        if (queue.length > MAX_QUEUE) restartSoon('the server fell behind');
+        else void pump();
+      };
+      rec.onerror = () => {
+        if (session === mine) restartSoon('the recorder failed');
+      };
+      lastData = Date.now();
+      debug.recordings++;
+      rec.start(TIMESLICE_MS);
+      return mimeType;
+    };
+
+    /**
+     * The server wants a new recording (to change the quality): restart only
+     * the recorder, keeping the camera and mic open, so viewers see a pause of
+     * about a second rather than the camera reopening.
+     */
+    const newRecording = (why: string) => {
+      const stream = recordedStream;
+      const old = recorder;
+      if (!stream || !old || stream.getTracks().some((t) => t.readyState === 'ended')) {
+        restartSoon(why);
+        return;
+      }
+      console.info(`[stream] ${why} — new recording`);
+      debug.restarts = [...debug.restarts.slice(-9), `${new Date().toLocaleTimeString()} ${why}`];
+      session = '';
+      recorder = null;
+      try {
+        if (old.state !== 'inactive') old.stop();
+      } catch {
+        /* already stopped */
+      }
+      beginRecorder(stream);
     };
 
     const pump = async () => {
@@ -143,9 +206,15 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
           }
           if (session !== mine) return;
           if (!res.ok) {
-            const body = (await res.json().catch(() => ({}))) as { on?: boolean; busy?: boolean; error?: string };
+            const body = (await res.json().catch(() => ({}))) as {
+              on?: boolean;
+              busy?: boolean;
+              newRecording?: boolean;
+              error?: string;
+            };
             if (body.on === false) stopRecording();
             else if (body.busy) restartSoon('another display tab is sending', BUSY_WAIT_MS);
+            else if (body.newRecording) newRecording(body.error ?? 'the server asked for a new recording');
             else restartSoon(body.error ?? `server said ${res.status}`);
             return;
           }
@@ -220,51 +289,24 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
         hasAudio = audioTracks.length > 0;
 
         const stream = new MediaStream([videoTrack, ...audioTracks]);
-        const mimeType = MIME_CANDIDATES.find((m) => MediaRecorder.isTypeSupported(m));
-        const rec = new MediaRecorder(stream, {
-          mimeType,
-          videoBitsPerSecond: 8_000_000, // only travels inside this PC; the server sets the real bitrate
-          audioBitsPerSecond: 128_000,
-        });
-
         tracks = opened;
-        recorder = rec;
         soundMeter = audioTracks[0] ? startSoundMeter(audioTracks[0]) : null;
-        session = newId();
-        seq = 0;
-        queue = [];
-        const mine = session;
-
-        rec.ondataavailable = (e) => {
-          if (session !== mine) return;
-          debug.chunks++;
-          if (!e.data.size) {
-            debug.emptyChunks++;
-            return;
-          }
-          debug.bytes += e.data.size;
-          lastData = Date.now();
-          queue.push(e.data);
-          if (queue.length > MAX_QUEUE) restartSoon('the server fell behind');
-          else void pump();
-        };
-        rec.onerror = () => {
-          if (session === mine) restartSoon('the recorder failed');
-        };
         opened.forEach((t) =>
           t.addEventListener(
             'ended',
             () => {
-              if (session === mine) restartSoon(`the ${t.kind === 'video' ? 'camera' : 'microphone'} stopped`);
+              // Any recording of this camera (the server may have asked for new ones since).
+              if (gen === generation && running) {
+                restartSoon(`the ${t.kind === 'video' ? 'camera' : 'microphone'} stopped`);
+              }
             },
             { once: true },
           ),
         );
 
         await report(warning);
-        lastData = Date.now();
-        debug.recordings++;
-        rec.start(TIMESLICE_MS);
+        if (cleanupIfStale()) return;
+        const mimeType = beginRecorder(stream);
         console.info(`[stream] recording (${mimeType ?? 'default format'})`);
       } catch (err) {
         if (cleanupIfStale()) return;

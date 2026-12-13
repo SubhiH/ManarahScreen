@@ -89,7 +89,15 @@ export async function facebookConnectWithToken(
   if (!token || /\s/.test(token)) throw new FacebookError('Paste the access token from the Graph API Explorer.');
 
   // Checks the app ID + secret, and that the token is for this app and has the permissions.
-  let info: { app_id?: string; is_valid?: boolean; scopes?: string[] } | undefined;
+  let info:
+    | {
+        app_id?: string;
+        is_valid?: boolean;
+        scopes?: string[];
+        /** Per permission, the Pages (target_ids) the person ticked for it. */
+        granular_scopes?: { scope: string; target_ids?: string[] }[];
+      }
+    | undefined;
   try {
     info = (
       await graph<{ data?: typeof info }>('GET', '/debug_token', {
@@ -135,12 +143,32 @@ export async function facebookConnectWithToken(
     '/me/accounts',
     { fields: 'id,name,access_token,tasks', limit: '100', access_token: long.access_token },
   );
-  const pages = (accounts.data ?? [])
+  type PageRow = { id: string; name: string; access_token?: string; tasks?: string[] };
+  let rows: PageRow[] = accounts.data ?? [];
+  if (!rows.length) {
+    // A Page owned by a business portfolio is left out of /me/accounts (unless the token has
+    // business_management), but the Pages ticked in the dialog can still be asked for directly.
+    const ticked = new Set(
+      (info.granular_scopes ?? [])
+        .filter((g) => g.scope === 'pages_manage_posts' || g.scope === 'pages_show_list')
+        .flatMap((g) => g.target_ids ?? []),
+    );
+    for (const id of [...ticked].slice(0, 25)) {
+      const row = await graph<PageRow>('GET', `/${encodeURIComponent(id)}`, {
+        fields: 'id,name,access_token,tasks',
+        access_token: long.access_token,
+      }).catch(() => null);
+      if (row?.id) rows.push(row);
+    }
+  }
+  const pages = rows
     .filter((p) => p.access_token && (!p.tasks || p.tasks.includes('CREATE_CONTENT')))
     .map((p) => ({ id: p.id, name: p.name, token: p.access_token! }));
   if (!pages.length) {
     throw new FacebookError(
-      "No Page found that you can post to. When the Explorer asks, choose the masjid's Page, and make sure you have full control (or content) access to it.",
+      rows.length
+        ? `Facebook says you can't post to ${rows.map((p) => `“${p.name}”`).join(', ')}. You need full control (or content) access to the Page.`
+        : "Facebook didn't return the masjid's Page. In the Graph API Explorer, also add business_management (needed when a business portfolio owns the Page), press Generate Access Token, and tick the masjid's Page, and its business if asked.",
     );
   }
   if (pages.length === 1) {
