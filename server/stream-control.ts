@@ -1,5 +1,5 @@
 import { DateTime } from 'luxon';
-import { cacheRead, cacheWrite, getSettings, saveSettings, SettingsShape } from './db';
+import { cacheRead, cacheWrite, getSettings, saveSettings, SettingsShape, type StreamSlot } from './db';
 import {
   facebookConnected,
   facebookEndLeftover,
@@ -93,7 +93,7 @@ export type StreamOverview = StreamStatus & {
 };
 
 /** Throws with a message for the admin when there is nowhere to stream to. */
-export function goLive(from: 'admin' | 'schedule' | 'resume') {
+export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
   const s = getSettings();
   const facebookApi = s.streamFacebookEnabled && facebookConnected();
   const facebookKey = s.streamFacebookEnabled && !!s.streamFacebookKey.trim();
@@ -186,7 +186,7 @@ function facebookDescription(title: string, subtitle: string): string {
   return [title.trim(), subtitle.trim()].filter(Boolean).join('\n');
 }
 
-export function stopStream(from: 'admin' | 'schedule') {
+export function stopStream(from: 'admin' | 'schedule' | 'website') {
   generation++;
   const wasOn = streamer.isOn();
   streamer.stop();
@@ -338,15 +338,34 @@ export function streamOverview(): StreamOverview {
       health: facebookReport ?? undefined,
     },
     engine: streamer.ffmpegStatus(),
-    schedule: { ...streamScheduleInfo(s, DateTime.now().setZone(s.timezone)), note: scheduleNote },
+    schedule: { ...streamScheduleInfo(withWebsiteSlots(s), DateTime.now().setZone(s.timezone)), note: scheduleNote },
   };
 }
 
 /* ---------- schedule ---------- */
 
+/**
+ * Slots scheduled through the masjid website (website-stream.ts keeps the list
+ * up to date). Kept apart from the Admin schedule, so neither overwrites the
+ * other, and followed the same way. Ignored while no website key is saved, or
+ * while control from the website is switched off.
+ */
+export const WEBSITE_SCHEDULE_KEY = 'website:stream-schedule';
+export type WebsiteSlot = StreamSlot & { id: number | string; requestedBy?: string };
+
+export function websiteSlots(s: SettingsShape = getSettings()): WebsiteSlot[] {
+  if (!s.websiteStreamKey || !s.websiteStreamEnabled) return [];
+  return cacheRead<WebsiteSlot[] | null>(WEBSITE_SCHEDULE_KEY)?.value ?? [];
+}
+
+function withWebsiteSlots(s: SettingsShape): SettingsShape {
+  const extra = websiteSlots(s);
+  return extra.length ? { ...s, streamSchedule: [...s.streamSchedule, ...extra] } : s;
+}
+
 function currentEdge() {
   const s = getSettings();
-  return latestStreamEdge(s, DateTime.now().setZone(s.timezone));
+  return latestStreamEdge(withWebsiteSlots(s), DateTime.now().setZone(s.timezone));
 }
 
 /**

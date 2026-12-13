@@ -65,6 +65,7 @@ import {
 } from './stream-preview';
 import { youtubeAuthUrl, youtubeDisconnect, youtubeFinishAuth } from './youtube';
 import { facebookChoosePage, facebookConnectWithToken, facebookDisconnect, FacebookError } from './facebook';
+import { startWebsiteStream, websiteSettingsChanged, websiteStreamStatus } from './website-stream';
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -88,6 +89,9 @@ app.get('/api/settings/public', (_req, res) => {
     youtubeClientSecret,
     facebookAppId,
     facebookAppSecret,
+    websiteStreamEnabled,
+    websiteStreamUrl,
+    websiteStreamKey,
     ...publicBits
   } = s;
   res.json({
@@ -618,6 +622,40 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     }
     body[key] = v;
   }
+  if (body.websiteStreamUrl !== undefined) {
+    const v = String(body.websiteStreamUrl).trim();
+    let ok = false;
+    try {
+      ok = ['https:', 'http:'].includes(new URL(v).protocol);
+    } catch {}
+    if (!ok || /\s/.test(v) || v.length > 300) {
+      res.status(400).json({ error: 'The website address must start with https://' });
+      return;
+    }
+    body.websiteStreamUrl = v;
+  }
+  if (body.websiteStreamKey !== undefined) {
+    const v = String(body.websiteStreamKey).trim();
+    if (v && (!v.startsWith('micscreen_') || /\s/.test(v) || v.length > 300)) {
+      res.status(400).json({
+        error:
+          'The key from the website starts with micscreen_. Copy it again from the website: Admin → Settings → Muse → Screen computer.',
+      });
+      return;
+    }
+    body.websiteStreamKey = v;
+  }
+  if (body.websiteStreamEnabled !== undefined && typeof body.websiteStreamEnabled !== 'boolean') {
+    res.status(400).json({ error: 'websiteStreamEnabled must be a boolean' });
+    return;
+  }
+  const before = getSettings();
+  const websiteConnectionChanged =
+    (body.websiteStreamUrl !== undefined && body.websiteStreamUrl !== before.websiteStreamUrl) ||
+    (body.websiteStreamKey !== undefined && body.websiteStreamKey !== before.websiteStreamKey);
+  const websiteChanged =
+    websiteConnectionChanged ||
+    (body.websiteStreamEnabled !== undefined && body.websiteStreamEnabled !== before.websiteStreamEnabled);
   // Setting liveMode here counts as a button press; only the automations mark it otherwise.
   delete (body as Record<string, unknown>).liveModeChangedAt;
   if (body.liveMode !== undefined) body.liveModeSource = 'manual';
@@ -640,6 +678,7 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     rebaselineStreamSchedule();
     tickStreamSchedule();
   }
+  if (websiteChanged) websiteSettingsChanged(websiteConnectionChanged);
   const { adminPinHash, ...safe } = next;
   res.json(safe);
 });
@@ -742,6 +781,11 @@ app.post('/api/admin/stream/start', requireAdmin, (_req, res) => {
     return;
   }
   res.json(streamOverview());
+});
+
+// Start / stop / schedule requests from the masjid website: is the check-in working, and what came in.
+app.get('/api/admin/website-stream', requireAdmin, (_req, res) => {
+  res.json(websiteStreamStatus());
 });
 
 app.post('/api/admin/stream/stop', requireAdmin, (_req, res) => {
@@ -992,6 +1036,8 @@ app.listen(PORT, () => {
   startLiveSwitch();
   // Picks a stream back up after a restart, then follows the stream schedule.
   startStreamControl();
+  // Then checks the website for start / stop / schedule requests.
+  startWebsiteStream();
   const settings = getSettings();
   const hasConfiguredSource =
     ((settings.prayerTimesSource === 'masjidal' || settings.slidesSource === 'masjidal') &&

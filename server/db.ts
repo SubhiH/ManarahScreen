@@ -142,6 +142,10 @@ export type SettingsShape = {
   youtubeClientSecret: string;      // secret: never sent to the display
   facebookAppId: string;            // Meta app used to connect the Facebook Page (server/facebook.ts)
   facebookAppSecret: string;        // secret: never sent to the display
+  // Start / stop / schedule requests made on the masjid website (server/website-stream.ts).
+  websiteStreamEnabled: boolean;    // act on them; off = still check in and report, but refuse requests and skip slots
+  websiteStreamUrl: string;         // the website's check-in address
+  websiteStreamKey: string;         // secret ('micscreen_…'): never sent to the display; '' = off
 };
 
 export const DEFAULT_SETTINGS: SettingsShape = {
@@ -214,6 +218,9 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   youtubeClientSecret: '',
   facebookAppId: '',
   facebookAppSecret: '',
+  websiteStreamEnabled: true,
+  websiteStreamUrl: 'https://www.maldenislamiccenter.org/api/screen/stream',
+  websiteStreamKey: '',
 };
 
 const getStmt = db.prepare('SELECT value FROM settings WHERE key = ?');

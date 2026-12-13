@@ -55,6 +55,22 @@ export function sanitizeStreamSchedule(raw: unknown): StreamSlot[] {
   });
 }
 
+/**
+ * A one-off slot from the website, or null when it isn't a valid one. Unlike
+ * sanitizeStreamSchedule this never throws and has no slot limit (the website's
+ * list also keeps slots that have ended); a title that's too long is cut short.
+ */
+export function parseOneOffSlot(raw: unknown): StreamSlot | null {
+  const e = (raw ?? {}) as Record<string, unknown>;
+  const date = String(e.date ?? '');
+  const start = String(e.start ?? '');
+  const end = String(e.end ?? '');
+  if (!DATE.test(date) || !DateTime.fromISO(date).isValid) return null;
+  if (!HM.test(start) || !HM.test(end) || end <= start) return null;
+  const text = (v: unknown, max: number) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+  return { date, start, end, title: text(e.title, STREAM_TITLE_MAX), subtitle: text(e.subtitle, STREAM_SUBTITLE_MAX) };
+}
+
 function at(day: DateTime, hm: string): DateTime {
   const [hour, minute] = hm.split(':').map(Number);
   return day.set({ hour, minute, second: 0, millisecond: 0 });

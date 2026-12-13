@@ -208,6 +208,34 @@ export type StreamStatus = {
   };
 };
 
+/** Start / stop / schedule requests from the masjid website. Keep in sync with server/website-stream.ts. */
+export type WebsiteStreamStatus = {
+  /** A website key is saved (otherwise requests are off). */
+  configured: boolean;
+  /** Control from the website is switched on (off: still checks in, but refuses requests and skips its slots). */
+  enabled: boolean;
+  /** When the last check-in got an answer. */
+  lastOkAt?: number;
+  /** Why the last check-in failed; cleared by the next one that works. */
+  error?: string;
+  /** The website refused the key (replaced or removed there). */
+  keyRejected?: boolean;
+  /** The schedule switch is off while the website has slots still to come. */
+  scheduleOff: boolean;
+  /** Streams scheduled on the website (one-off slots), including today's and yesterday's that ended. */
+  slots: (StreamSlot & { id: number | string; requestedBy?: string; ended: boolean })[];
+  /** Start / stop requests acted on since the server started, newest first. */
+  recent: {
+    id: number | string;
+    action: string;
+    title: string;
+    requestedBy?: string;
+    at: number;
+    status: 'done' | 'failed';
+    message?: string;
+  }[];
+};
+
 /** What the display draws over the streamed video (from /api/stream/state). */
 export type StreamOverlay = {
   /** '' = no title banner. */

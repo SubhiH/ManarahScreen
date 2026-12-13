@@ -1,4 +1,11 @@
-import type { PublicSettings, StreamSlot, StreamStatus, TodayPrayerPayload, UnifiedSlide } from './types';
+import type {
+  PublicSettings,
+  StreamSlot,
+  StreamStatus,
+  TodayPrayerPayload,
+  UnifiedSlide,
+  WebsiteStreamStatus,
+} from './types';
 
 async function j<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { credentials: 'include', ...init });
@@ -69,6 +76,9 @@ export const api = {
         youtubeClientSecret: string;
         facebookAppId: string;
         facebookAppSecret: string;
+        websiteStreamEnabled: boolean;
+        websiteStreamUrl: string;
+        websiteStreamKey: string;
       }
     >('/api/admin/settings'),
   adminPutSettings: (patch: Record<string, unknown>) =>
@@ -163,6 +173,7 @@ export const api = {
       body: JSON.stringify({ url }),
     }),
   adminYoutubeDisconnect: () => j<{ ok: true }>('/api/admin/youtube/disconnect', { method: 'POST' }),
+  adminWebsiteStream: () => j<WebsiteStreamStatus>('/api/admin/website-stream'),
   adminStreamUploadReset: () => j<StreamStatus>('/api/admin/stream/upload-reset', { method: 'POST' }),
   adminFacebookConnect: (token: string) =>
     j<{ connected: true; pageName: string } | { choose: { id: string; name: string }[] }>(

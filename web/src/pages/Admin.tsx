@@ -22,6 +22,7 @@ import type {
   StreamSlot,
   StreamStatus,
   UnifiedSlide,
+  WebsiteStreamStatus,
 } from '@/lib/types';
 
 export default function Admin() {
@@ -757,6 +758,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
       <h3 className="mb-3 mt-8 text-sm font-semibold uppercase tracking-wide text-theme-text-dim">Setup</h3>
       <YoutubeCard s={s} save={save} st={st} />
       <FacebookCard s={s} save={save} st={st} />
+      <WebsiteRequestsCard s={s} save={save} />
 
       <CollapsibleCard
         title="Quality"
@@ -1384,6 +1386,10 @@ function StreamScheduleCard({ s, save }: { s: SettingsState; save: SaveFn }) {
     onError: (e: Error) => setResult(`✗ ${e.message}`),
   });
   const hasProblem = slots.some((slot) => streamSlotProblem(slot) !== null);
+  const websiteQ = useWebsiteStream();
+  const webSlots = websiteQ.data?.configured ? websiteQ.data.slots : [];
+  const slotTime = (date: string, hm: string, fmt: string) =>
+    DateTime.fromISO(`${date}T${hm}`, { zone: s.timezone }).toFormat(fmt);
 
   return (
     <Card title="Stream schedule">
@@ -1399,7 +1405,7 @@ function StreamScheduleCard({ s, save }: { s: SettingsState; save: SaveFn }) {
           <span className="text-sm font-medium text-theme-text-dim">Slots · {s.timezone} time</span>
           {edited && <span className="text-xs font-semibold text-theme-accent">Unsaved changes</span>}
         </div>
-        {slots.length === 0 && (
+        {slots.length === 0 && webSlots.length === 0 && (
           <div className="text-sm text-theme-text-dim/70">No slots — the stream only starts when someone presses Go live.</div>
         )}
         {slots.map((slot, i) => {
@@ -1494,6 +1500,43 @@ function StreamScheduleCard({ s, save }: { s: SettingsState; save: SaveFn }) {
           );
         })}
       </div>
+
+      {webSlots.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <span className="text-sm font-medium text-theme-text-dim">
+            Scheduled on the website (through Muse) · change or cancel these there
+          </span>
+          {webSlots.map((slot) => (
+            <div
+              key={String(slot.id)}
+              className={cn(
+                'flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded-md border border-theme-border/10 p-3 text-sm',
+                (slot.ended || !websiteQ.data?.enabled) && 'opacity-60',
+              )}
+            >
+              <span className="font-medium text-theme-text/90">
+                {slotTime(slot.date ?? '', slot.start, 'ccc d LLL · h:mm a')} – {slotTime(slot.date ?? '', slot.end, 'h:mm a')}
+              </span>
+              <span dir="auto" className="text-theme-text-dim">
+                {slot.title ? `“${slot.title}”` : 'Current title'}
+                {slot.subtitle ? ` · ${slot.subtitle}` : ''}
+              </span>
+              {slot.requestedBy && <span className="text-xs text-theme-text-dim/70">by {slot.requestedBy}</span>}
+              {slot.ended && <span className="text-xs text-theme-text-dim">Ended</span>}
+            </div>
+          ))}
+          {!websiteQ.data?.enabled && (
+            <span className="text-sm text-amber-400">
+              Control from the website is switched off (under Website requests), so these won't start.
+            </span>
+          )}
+          {websiteQ.data?.scheduleOff && (
+            <span className="text-sm text-amber-400">
+              The switch above is off, so these won't start either.
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-3">
         <button
@@ -2309,6 +2352,147 @@ function StreamKeyFields({
         <span className="text-xs text-theme-text-dim/70">Changes apply the next time the stream starts.</span>
       </div>
     </>
+  );
+}
+
+function useWebsiteStream() {
+  return useQuery({
+    queryKey: ['admin-website-stream'],
+    queryFn: () => api.adminWebsiteStream(),
+    refetchInterval: 5_000,
+  });
+}
+
+/** How the check-ins with the website are going. */
+function websiteCheck(ws?: WebsiteStreamStatus): { tone: 'ok' | 'wait' | 'bad' | 'off'; summary: string; text: string } {
+  const ago = (ms: number) => `${fmtDuration(Math.max(0, Date.now() - ms) / 1000)} ago`;
+  if (!ws) return { tone: 'wait', summary: '', text: 'Checking…' };
+  if (!ws.configured) return { tone: 'off', summary: 'Off', text: 'Off: paste the key from the website below.' };
+  if (ws.error) {
+    return {
+      tone: 'bad',
+      summary: ws.keyRejected ? 'The website refused the key' : 'Last check failed',
+      text: ws.lastOkAt ? `${ws.error} Last good check: ${ago(ws.lastOkAt)}.` : ws.error,
+    };
+  }
+  if (ws.lastOkAt) {
+    return {
+      tone: 'ok',
+      summary: ws.enabled ? 'Connected' : 'Connected · control switched off',
+      text: `Connected · last check ${ago(ws.lastOkAt)}. Checks every 15 seconds.`,
+    };
+  }
+  return { tone: 'wait', summary: 'Checking…', text: 'Checking…' };
+}
+
+const REQUEST_ACTIONS: Record<string, string> = { start: 'Go live', stop: 'Stop' };
+
+/**
+ * Requests made on the masjid website: admins ask Muse (in WhatsApp) to start
+ * or stop the stream, or to schedule one, and this PC picks them up.
+ */
+function WebsiteRequestsCard({ s, save }: { s: SettingsState; save: SaveFn }) {
+  const qc = useQueryClient();
+  const ws = useWebsiteStream().data;
+  const [key, setKey] = useState(s.websiteStreamKey);
+  const [url, setUrl] = useState(s.websiteStreamUrl);
+  const [showKey, setShowKey] = useState(false);
+  const [result, setResult] = useState<string>();
+  const saveM = useMutation({
+    mutationFn: () => api.adminPutSettings({ websiteStreamKey: key, websiteStreamUrl: url }),
+    onMutate: () => setResult(undefined),
+    onSuccess: () => {
+      setResult('✓ Saved');
+      qc.invalidateQueries({ queryKey: ['admin-settings'] });
+      // The first check-in with the new key follows straight away.
+      setTimeout(() => qc.invalidateQueries({ queryKey: ['admin-website-stream'] }), 2_000);
+    },
+    onError: (e: Error) => setResult(`✗ ${e.message}`),
+  });
+  const dirty = key.trim() !== s.websiteStreamKey || url.trim() !== s.websiteStreamUrl;
+  const check = websiteCheck(ws);
+
+  return (
+    <CollapsibleCard title="Website requests (Muse)" summary={check.summary} tone={check.tone === 'ok' && ws?.enabled ? 'ok' : check.tone === 'bad' ? 'bad' : 'off'}>
+      <div className="text-sm text-theme-text-dim">
+        Admins can ask Muse in WhatsApp to start or stop the stream, or to schedule one, from anywhere. The website keeps
+        those requests; this PC checks for them every 15 seconds and tells the website how the stream is going. A start or
+        stop from the website works like pressing Go live or Stop here. Streams scheduled there show under Stream schedule,
+        and still start and stop on time if the website or the internet is down.
+      </div>
+      <Field
+        label="Allow starting, stopping and scheduling the stream from the website"
+        hint="When off, this PC still tells the website how the stream is going, but refuses start and stop requests straight away (they never run later) and doesn't follow streams scheduled there."
+      >
+        <Toggle value={s.websiteStreamEnabled} onChange={(v) => save({ websiteStreamEnabled: v })} />
+      </Field>
+      <div className="flex flex-col gap-1.5">
+        <span className="text-sm font-medium text-theme-text-dim">Screen computer key</span>
+        <div className="flex gap-2">
+          <input
+            className={cn(inputCls, 'flex-1 font-mono')}
+            type={showKey ? 'text' : 'password'}
+            value={key}
+            autoComplete="new-password"
+            placeholder="micscreen_…"
+            onChange={(e) => setKey(e.target.value)}
+            aria-label="Screen computer key"
+          />
+          <button type="button" onClick={() => setShowKey((v) => !v)} className={btnSecondary}>
+            {showKey ? 'Hide' : 'Show'}
+          </button>
+        </div>
+        <span className="text-xs text-theme-text-dim/70">
+          Create it on the website: Admin → Settings → Muse → Screen computer (it's shown only once there). Kept on the
+          display PC only. Without a key, this PC doesn't contact the website at all.
+        </span>
+      </div>
+      <details className="flex flex-col gap-2">
+        <summary className="cursor-pointer text-sm text-theme-text-dim">Website address</summary>
+        <input
+          className={cn(inputCls, 'mt-2 w-full font-mono text-xs')}
+          value={url}
+          onChange={(e) => setUrl(e.target.value)}
+          aria-label="Website address"
+        />
+      </details>
+      <div className="flex items-center gap-3">
+        <button type="button" onClick={() => saveM.mutate()} disabled={!dirty || saveM.isPending} className={btnPrimary}>
+          Save
+        </button>
+        {result && <span className={resultCls(result)}>{result}</span>}
+      </div>
+      <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
+        <StatusRow tone={check.tone} label="Website" text={check.text} />
+        {ws?.configured && !ws.enabled && (
+          <StatusRow
+            tone="off"
+            label="Control"
+            text="Switched off: requests from the website are refused, and streams scheduled there don't start."
+          />
+        )}
+        {ws?.scheduleOff && (
+          <StatusRow
+            tone="wait"
+            label="Schedule"
+            text="The stream schedule is switched off, so streams scheduled on the website won't start. Turn it on under Stream schedule."
+          />
+        )}
+        {ws && ws.recent.length > 0 && (
+          <div className="flex flex-col gap-1 pt-1">
+            <span className="font-medium text-theme-text-dim">Recent requests</span>
+            {ws.recent.map((r) => (
+              <span key={String(r.id)} className={r.status === 'failed' ? 'text-red-400' : 'text-theme-text-dim'}>
+                {fmtWhen(r.at, s.timezone)} · {REQUEST_ACTIONS[r.action] ?? r.action}
+                {r.title ? ` “${r.title}”` : ''}
+                {r.requestedBy ? ` by ${r.requestedBy}` : ''}
+                {r.message ? ` — ${r.message}` : ''}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    </CollapsibleCard>
   );
 }
 
