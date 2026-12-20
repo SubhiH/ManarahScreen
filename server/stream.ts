@@ -7,7 +7,7 @@ import fs from 'node:fs';
  *
  * The camera (NDI) and the mic only exist inside Chrome on the display, so the
  * display page records them (MediaRecorder, WebM) and POSTs the recording to
- * this server in one-second pieces. From there:
+ * this server in short pieces. From there:
  *
  *   display ──WebM──▶ encoder ffmpeg ──MPEG-TS──▶ pusher ffmpeg ──RTMPS──▶ YouTube
  *                     (H.264 + AAC,          └──▶ pusher ffmpeg ──RTMPS──▶ Facebook
@@ -18,8 +18,7 @@ import fs from 'node:fs';
  * restarts — the other keeps streaming.
  *
  * Each platform gets its own copy, so the upload here must carry all of them.
- * When it can't (a platform falls behind), the quality steps down to fit what
- * the upload actually manages, and the next stream starts there.
+ * Adapt only during this stream. A blocked destination can't measure link capacity.
  *
  * Only a display opened on this PC itself (localhost) is accepted as the
  * source, so another screen or laptop on the network can't feed the stream.
@@ -52,7 +51,7 @@ export type DestinationStatus = {
   watchUrl?: string;
   /** While live: seconds of video waiting to be uploaded to it (latency added by a slow upload). */
   behind?: number;
-  /** While live: how fast its copy is really going out, kbit/s. */
+  /** Rate accepted by the local pusher, kbit/s. */
   sendKbps?: number;
 };
 
@@ -67,6 +66,7 @@ export type StreamStatus = {
   sourceError?: string;
   /** The display is sending video without sound (no microphone); silence is added. */
   silentAudio: boolean;
+  sourceFps?: number;
   /**
    * The mic, as the display measures it: the loudest level in the last second
    * (dBFS, 0 is the loudest possible) and how many seconds it has been quiet.
@@ -80,17 +80,12 @@ export type StreamStatus = {
    * `floor`: already the lowest.
    */
   quality?: { height: number; videoKbps: number; reduced: boolean; changing: boolean; floor: boolean };
-  /** The upload here, as last measured while streaming (kbit/s in total); undefined if never too slow. */
-  uploadKbps?: number;
   destinations: DestinationStatus[];
   ffmpeg: string;
 };
 
 /**
- * Quality steps, best first. A stream starts at the chosen quality — or lower,
- * when the upload here was measured too slow for it before — and steps down
- * if a platform falls behind. Lectures are mostly still, so even the middle
- * steps look fine.
+ * Start at the selected quality and adapt to sustained backpressure.
  */
 type Level = { height: number; videoKbps: number; audioKbps: number };
 const LEVELS: Level[] = [
@@ -112,8 +107,9 @@ function levelKbps(l: Level): number {
 const BEHIND_LIMIT_S = 8;
 /** How far back the upload speed is measured. */
 const UPLOAD_WINDOW_MS = 30_000;
-/** A platform this many seconds behind uses all the upload it gets: from then on, what goes out shows the upload's limit. */
+/** Start timing a persistent backlog once two seconds are queued. */
 const SATURATED_S = 2;
+const SUSTAINED_MS = 6_000;
 /**
  * Plan to use this share of the measured upload. The measurement runs high (it counts what the
  * platforms' FFmpeg took, and right after the upload slows, network buffers on the way still soak
@@ -121,8 +117,9 @@ const SATURATED_S = 2;
  * quality for this stream only; too high costs viewers another pause when it steps down again.
  */
 const UPLOAD_HEADROOM = 0.6;
-/** A stream that kept up this long at a lowered quality lets the next one try a step higher. */
-const PROBE_UP_AFTER_MS = 10 * 60_000;
+/** Give a blocked connection one fresh attempt before reducing the shared encode. */
+const STALL_MS = 15_000;
+const RECOVERY_WINDOW_MS = 90_000;
 const FPS = 30;
 /** No video from the display for this long ends the encoder (the platforms see the stream drop). */
 const SOURCE_TIMEOUT_MS = 15_000;
@@ -174,8 +171,9 @@ type Pusher = {
   startedAt: number;
   retryMs: number;
   retryTimer: NodeJS.Timeout | null;
-  /** Set once the pusher has a progress report after start. */
-  sawProgress: boolean;
+  lastProgressAt: number;
+  outputTime: number;
+  lastRecoveryAt?: number;
   /**
    * Video waiting for this pusher, handed over one piece at a time. (Node would
    * otherwise batch everything waiting into one big write and only count it gone
@@ -197,6 +195,7 @@ type Run = {
   session: string;
   nextSeq: number;
   silentAudio: boolean;
+  sourceFps?: number;
   startedAt: number;
   /** Latest mic level from the display (dBFS); undefined if it doesn't measure. */
   soundLevel?: number;
@@ -215,16 +214,9 @@ export class Streamer {
   /** Best quality step for this stream (the chosen quality) and the one in use. */
   private topLevel = TOP_LEVEL['720p'];
   private level = TOP_LEVEL['720p'];
-  /** The level is picked when the first recording arrives (when it's known how many platforms there are). */
-  private levelChosen = false;
-  private levelSince = 0;
-  private steppedDown = false;
   private floorWarned = false;
   /** Set to ask the display for a new recording (at the new quality); the reason it's told. */
   private newRecordingWanted: string | undefined;
-  /** Total upload here (kbit/s), as measured when it last couldn't keep up. */
-  private uploadKbps: number | undefined;
-  private readonly onUploadMeasured: ((kbps: number) => void) | undefined;
   private run: Run | null = null;
   private pushers = new Map<DestinationId, Pusher>();
   private lastChunkAt = 0;
@@ -238,12 +230,9 @@ export class Streamer {
   private readonly ffmpeg: string;
   private readonly log: (msg: string) => void;
 
-  constructor(
-    opts: { ffmpeg?: string; log?: (msg: string) => void; onUploadMeasured?: (kbps: number) => void } = {},
-  ) {
+  constructor(opts: { ffmpeg?: string; log?: (msg: string) => void } = {}) {
     this.ffmpeg = opts.ffmpeg ?? resolveFfmpeg();
     this.log = opts.log ?? ((m) => console.log(`[stream] ${m}`));
-    this.onUploadMeasured = opts.onUploadMeasured;
   }
 
   isOn() {
@@ -285,21 +274,13 @@ export class Streamer {
       : `FFmpeg could not start: ${err.message}`;
   }
 
-  /**
-   * Go Live. Add where to send it with setDestination / setDestinationState.
-   * `uploadKbps`: the upload here as measured before, so the stream starts at
-   * a quality that fits instead of falling behind first.
-   */
-  start(quality: StreamQuality, uploadKbps?: number) {
+  start(quality: StreamQuality) {
     this.stopAll();
     this.on = true;
     this.topLevel = TOP_LEVEL[quality];
     this.level = this.topLevel;
-    this.levelChosen = false;
-    this.steppedDown = false;
     this.floorWarned = false;
     this.newRecordingWanted = undefined;
-    this.uploadKbps = uploadKbps;
     this.sourceError = undefined;
     this.lastEncoderError = undefined;
     this.lastChunkAt = 0;
@@ -307,30 +288,13 @@ export class Streamer {
       this.checkSource();
       this.checkUpload();
     }, 2_000);
-    this.log(`on at ${quality}${uploadKbps ? ` (upload here measured at about ${mbps(uploadKbps)})` : ''}`);
+    this.log(`on at ${quality}`);
   }
 
   stop() {
     if (!this.on) return;
-    // Kept up all along at a lowered quality: the upload may be better now, so the next stream tries higher.
-    if (
-      this.levelChosen &&
-      !this.steppedDown &&
-      this.level > this.topLevel &&
-      this.uploadKbps &&
-      Date.now() - this.levelSince >= PROBE_UP_AFTER_MS
-    ) {
-      this.uploadKbps = Math.round(this.uploadKbps * 1.3);
-      this.onUploadMeasured?.(this.uploadKbps);
-      this.log('kept up for the whole stream — the next one starts a step higher');
-    }
     this.stopAll();
     this.log('off');
-  }
-
-  /** Forget the measured upload: the next stream starts at the chosen quality. */
-  forgetUpload() {
-    this.uploadKbps = undefined;
   }
 
   /** Where to send one platform's copy. Replaces any earlier address for it. */
@@ -389,7 +353,7 @@ export class Streamer {
    * when the piece doesn't fit — the display then starts a new recording.
    */
   async acceptChunk(
-    piece: { client: string; session: string; seq: number; hasAudio: boolean; level?: number },
+    piece: { client: string; session: string; seq: number; hasAudio: boolean; level?: number; sourceFps?: number },
     data: Buffer,
   ): Promise<{ ok: boolean; busy?: boolean; newRecording?: boolean; reason?: string }> {
     const { session, seq } = piece;
@@ -408,6 +372,7 @@ export class Streamer {
     }
     const run = this.run!;
     run.nextSeq = seq + 1;
+    run.sourceFps = piece.sourceFps;
     this.lastChunkAt = Date.now();
     if (piece.level !== undefined && !run.silentAudio) {
       run.soundLevel = piece.level;
@@ -443,6 +408,7 @@ export class Streamer {
       lastChunkAgo: ago === null ? null : Math.round(ago),
       sourceError: this.sourceError,
       silentAudio: !!run?.silentAudio,
+      sourceFps: run?.sourceFps,
       sound:
         receiving && run && run.soundLevel !== undefined
           ? {
@@ -465,7 +431,6 @@ export class Streamer {
             floor: this.level === LEVELS.length - 1,
           }
         : undefined,
-      uploadKbps: this.uploadKbps,
       destinations: [...this.pushers.values()].map((p) => ({
         ...p.status,
         ...(p.proc && p.status.state === 'live'
@@ -491,7 +456,8 @@ export class Streamer {
         startedAt: 0,
         retryMs: RETRY_MIN_MS,
         retryTimer: null,
-        sawProgress: false,
+        lastProgressAt: 0,
+        outputTime: 0,
         queue: [],
         queuedBytes: 0,
         writing: false,
@@ -525,11 +491,7 @@ export class Streamer {
     }
   }
 
-  /**
-   * Every 2s while sending: how far behind each platform's upload is, and how
-   * fast it really goes out. A platform BEHIND_LIMIT_S behind means the upload
-   * can't carry this quality to every platform: step down to what it manages.
-   */
+  /** Check for blocked pushers and sustained backpressure every two seconds. */
   private checkUpload() {
     const run = this.run;
     if (!run) return;
@@ -540,7 +502,12 @@ export class Streamer {
     const nominal = (levelKbps(LEVELS[this.level]) * 1000) / 8;
     const live: Pusher[] = [];
     for (const p of this.pushers.values()) {
-      if (!p.proc || !p.dest || p.status.state !== 'live') continue;
+      if (!p.proc || !p.dest) continue;
+      if (now - p.lastProgressAt > STALL_MS && now - this.lastChunkAt < 3000 && run.outBytes > 0) {
+        this.reconnect(p);
+        continue;
+      }
+      if (p.status.state !== 'live') continue;
       const queued = p.queuedBytes;
       p.samples.push({ at: now, taken: p.written - queued });
       trimSamples(p.samples, now);
@@ -551,62 +518,47 @@ export class Streamer {
       p.sendKbps = rate !== undefined ? Math.round((rate * 8) / 1000) : undefined;
       live.push(p);
     }
-    if (this.newRecordingWanted || made === undefined || !live.some((p) => (p.behind ?? 0) >= BEHIND_LIMIT_S)) {
-      return;
+    if (this.newRecordingWanted || made === undefined) return;
+    const slow = live.filter(
+      (p) => (p.behind ?? 0) >= BEHIND_LIMIT_S && now - (p.behindSince ?? now) >= SUSTAINED_MS,
+    );
+    if (!slow.length) return;
+    // A single bad route or a hung socket can block FFmpeg even on a fast link.
+    // Flush that copy first, without restarting the other destination.
+    const isolated = live.some((p) => (p.behind ?? 0) < SATURATED_S);
+    for (const p of slow) {
+      if (now - p.lastProgressAt > SUSTAINED_MS || (isolated && now - (p.lastRecoveryAt ?? 0) > RECOVERY_WINDOW_MS)) {
+        this.reconnect(p);
+        return;
+      }
     }
-    // The copies share the upload, so together they show what it carries: count what went out
-    // since the first of them ran short of it (earlier, they took all they were given, which says
-    // nothing about the limit). One that only just reconnected has no speed yet: wait for it.
     const since = Math.min(...live.map((p) => p.behindSince ?? now));
     const rates = live.map((p) => rateOf(p.samples.filter((x) => x.at >= since).map((x) => ({ at: x.at, n: x.taken }))));
     if (rates.some((r) => r === undefined)) return;
     const total = (rates.reduce((sum: number, r) => sum + r!, 0) * 8) / 1000;
     const perCopy = Math.max(50, total / live.length);
-    this.uploadKbps = Math.round(total);
-    this.onUploadMeasured?.(this.uploadKbps);
-    // Each step's full bitrate is the most it will use (still scenes use less), so it surely fits.
+    // Bytes accepted by FFmpeg are only a proxy for throughput. Bound each
+    // reduction so a brief dip cannot send a 720p stream straight to 360p.
     const fits = perCopy * UPLOAD_HEADROOM;
-    let next = LEVELS.findIndex((l, i) => i > this.level && levelKbps(l) <= fits);
-    if (next < 0) next = LEVELS.length - 1;
+    const target = LEVELS.findIndex((l, i) => i > this.level && levelKbps(l) <= fits);
+    const next = Math.min(this.level + 2, target < 0 ? LEVELS.length - 1 : target);
     if (next <= this.level) {
       if (!this.floorWarned) {
         this.floorWarned = true;
-        this.log(`upload too slow even at the lowest quality (about ${mbps(this.uploadKbps)} for ${live.length})`);
+        this.log(`video queued even at the lowest quality (about ${mbps(total)} for ${live.length})`);
       }
       return;
     }
     this.level = next;
-    this.levelSince = now;
-    this.steppedDown = true;
     const l = LEVELS[next];
     this.log(
-      `upload too slow for ${live.length} platform(s) (about ${mbps(this.uploadKbps)} in total) — lowering to ${l.height}p at ${l.videoKbps} kbps`,
+      `video queued for ${live.length} platform(s) (about ${mbps(total)} in total) — lowering to ${l.height}p at ${l.videoKbps} kbps`,
     );
     this.newRecordingWanted = 'lowering the quality to fit the upload';
   }
 
-  /** The quality for a stream's first recording: the chosen one, unless the upload measured before can't carry it. */
-  private startingLevel(): number {
-    if (!this.uploadKbps) return this.topLevel;
-    const copies = Math.max(
-      1,
-      [...this.pushers.values()].filter((p) => p.dest || p.status.state === 'preparing').length,
-    );
-    const fits = (this.uploadKbps * UPLOAD_HEADROOM) / copies;
-    const i = LEVELS.findIndex((l, idx) => idx >= this.topLevel && levelKbps(l) <= fits);
-    return i < 0 ? LEVELS.length - 1 : i;
-  }
-
   private startEncoder(session: string, silentAudio: boolean) {
     this.stopEncoder();
-    if (!this.levelChosen) {
-      this.levelChosen = true;
-      this.level = this.startingLevel();
-      this.levelSince = Date.now();
-      if (this.level > this.topLevel) {
-        this.log(`starting at ${LEVELS[this.level].height}p to fit the upload measured here before`);
-      }
-    }
     this.newRecordingWanted = undefined;
     // A new recording starts its timestamps from zero, so the pushers
     // reconnect with it rather than splice it onto the old one.
@@ -624,6 +576,7 @@ export class Streamer {
       '-hide_banner',
       '-loglevel', 'error',
       '-fflags', '+genpts+discardcorrupt',
+      '-analyzeduration', '500000',
       '-thread_queue_size', '1024',
       '-i', 'pipe:0',
       // Without a mic, add silence: the platforms (Facebook especially) expect sound.
@@ -633,6 +586,7 @@ export class Streamer {
       '-vf', `fps=${FPS},scale=-2:${q.height}:flags=bicubic,format=yuv420p`,
       '-c:v', 'libx264',
       '-preset', 'veryfast',
+      '-tune', 'zerolatency',
       '-profile:v', 'high',
       '-b:v', `${kbps}k`,
       '-maxrate', `${kbps}k`,
@@ -713,10 +667,7 @@ export class Streamer {
     }
     if (!p.proc.stdin.writable) return;
     if (p.queuedBytes > PUSHER_BACKLOG_BYTES) {
-      this.log(`${p.dest.label}: upload can't keep up — reconnecting`);
-      p.status = { ...p.status, state: 'retrying', message: "The upload couldn't keep up. Reconnecting…", liveSince: undefined };
-      this.stopPusher(p, true);
-      this.scheduleRetry(p);
+      this.reconnect(p);
       return;
     }
     p.queue.push(buf);
@@ -753,6 +704,9 @@ export class Streamer {
       '-hide_banner',
       '-loglevel', 'error',
       '-f', 'mpegts',
+      // A reconnect can start mid-GOP. Allow one complete two-second GOP
+      // to find the next H.264 header and the audio stream.
+      '-analyzeduration', '2500000',
       '-i', 'pipe:0',
       '-c', 'copy',
       '-f', 'flv',
@@ -764,7 +718,8 @@ export class Streamer {
     const proc = spawn(this.ffmpeg, args, { windowsHide: true });
     p.proc = proc;
     p.startedAt = Date.now();
-    p.sawProgress = false;
+    p.lastProgressAt = p.startedAt;
+    p.outputTime = 0;
     this.clearQueue(p);
     p.written = 0;
     p.samples = [];
@@ -781,11 +736,15 @@ export class Streamer {
       /* reported on close */
     });
     readLines(proc.stderr, (line) => {
-      if (line.startsWith('progress=')) {
-        if (!p.sawProgress && p.proc === proc) {
-          p.sawProgress = true;
+      if (p.proc !== proc) return;
+      if (line.startsWith('out_time_us=')) {
+        const outputTime = Number(line.slice('out_time_us='.length));
+        if (!Number.isFinite(outputTime) || outputTime <= p.outputTime) return;
+        p.outputTime = outputTime;
+        p.lastProgressAt = Date.now();
+        if (p.status.state === 'connecting') {
           p.status = { ...p.status, state: 'live', message: undefined, liveSince: Date.now() };
-          this.log(`${label}: live`);
+          this.log(`${label}: sending video`);
         }
         if (Date.now() - p.startedAt > HEALTHY_AFTER_MS) p.retryMs = RETRY_MIN_MS;
       } else if (!line.includes('=')) {
@@ -802,6 +761,14 @@ export class Streamer {
       p.status = { ...p.status, state: 'retrying', message: friendlyPushError(why), liveSince: undefined };
       this.scheduleRetry(p);
     });
+  }
+
+  private reconnect(p: Pusher) {
+    p.lastRecoveryAt = Date.now();
+    this.log(`${p.status.label}: stalled, reconnecting this destination`);
+    p.status = { ...p.status, state: 'retrying', message: 'Video stalled. Reconnecting…', liveSince: undefined };
+    this.stopPusher(p, true);
+    this.scheduleRetry(p);
   }
 
   private scheduleRetry(p: Pusher) {
@@ -875,7 +842,7 @@ function rateOf(samples: { at: number; n: number }[]): number | undefined {
   const a = samples[0];
   const b = samples[samples.length - 1];
   const span = (b.at - a.at) / 1000;
-  return span >= 6 ? Math.max(0, (b.n - a.n) / span) : undefined;
+  return span * 1000 >= SUSTAINED_MS ? Math.max(0, (b.n - a.n) / span) : undefined;
 }
 
 function mbps(kbps: number): string {

@@ -6,11 +6,11 @@ import type { CompositorMessage } from '@/workers/streamCompositor';
 /** How often the display asks the server whether an admin pressed Go Live. */
 const POLL_MS = 3_000;
 /** Length of each recorded piece sent to the server. */
-const TIMESLICE_MS = 1_000;
+const TIMESLICE_MS = 250;
 /** Wait before recording again after something went wrong. */
 const RESTART_MS = 3_000;
 const RETRY_AFTER_ERROR_MS = 10_000;
-/** Pieces waiting to be sent before we give up on this recording (~30s behind). */
+/** Pieces waiting to be sent before we give up on this recording (~8s behind). */
 const MAX_QUEUE = 30;
 /** Another tab on this PC is already sending: check again after this long. */
 const BUSY_WAIT_MS = 5_000;
@@ -46,7 +46,7 @@ const MIME_CANDIDATES = [
  * While the stream is on (Go live in /admin, or the stream schedule), records
  * this display's camera (the same one the live feed uses, e.g. NDI) and its
  * audio input (the imam's mic), lays the title banner and logo over the video,
- * and sends the recording to the local server in one-second pieces. The server
+ * and sends the recording to the local server in short pieces. The server
  * encodes it and streams it to YouTube and Facebook (server/stream.ts).
  *
  * Only runs on the display opened on the PC itself (http://localhost…), and
@@ -71,6 +71,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
     let sending = false;
     let blockedUntil = 0;
     let hasAudio = true;
+    let fullHD = true;
     let compositor: Compositor | null = null;
     let soundMeter: SoundMeter | null = null;
     /** Set when the overlay failed once: later recordings send the plain camera. */
@@ -185,17 +186,20 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
           const piece = queue[0];
           // The mic's level since the last piece, so Admin can show that sound is coming in.
           const level = soundMeter?.take();
+          const fps = compositor?.fps();
           if (level !== undefined) debug.soundDb = Math.round(level);
           let res: Response;
           try {
             res = await fetch('/api/stream/chunk', {
               method: 'POST',
+              signal: AbortSignal.timeout(STALL_MS),
               headers: {
                 'Content-Type': 'application/octet-stream',
                 'X-Stream-Client': client,
                 'X-Stream-Session': mine,
                 'X-Stream-Seq': String(seq),
                 'X-Stream-Audio': hasAudio ? '1' : '0',
+                ...(fps !== undefined ? { 'X-Stream-FPS': String(fps) } : {}),
                 ...(level !== undefined ? { 'X-Stream-Level': level.toFixed(1) } : {}),
               },
               body: piece,
@@ -243,8 +247,8 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
         const video = await navigator.mediaDevices.getUserMedia({
           video: {
             ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
+            width: { ideal: fullHD ? 1920 : 1280 },
+            height: { ideal: fullHD ? 1080 : 720 },
             frameRate: { ideal: 30 },
           },
           audio: false,
@@ -362,8 +366,8 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
         const video = await navigator.mediaDevices.getUserMedia({
           video: {
             ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
+            width: { ideal: fullHD ? 1920 : 1280 },
+            height: { ideal: fullHD ? 1080 : 720 },
             frameRate: { ideal: 30 },
           },
           audio: false,
@@ -441,9 +445,11 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
         const state = (await res.json()) as {
           on: boolean;
           isSource: boolean;
+          quality?: '720p' | '1080p';
           preview?: boolean;
           overlay: StreamOverlay | null;
         };
+        fullHD = state.quality !== '720p';
         overlay = state.overlay;
         compositor?.setOverlay(overlay);
         preview?.compositor.setOverlay(overlay);
@@ -487,6 +493,7 @@ type Compositor = {
   track: MediaStreamTrack;
   /** When the last new camera frame went through. */
   lastFrameAt: () => number;
+  fps: () => number | undefined;
   setOverlay: (o: StreamOverlay | null) => void;
   /** A small JPEG of the next camera frame (without the overlay); null if none came within 3s. */
   snapshot: (width: number) => Promise<Blob | null>;
@@ -524,6 +531,8 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
   let drawing = 0;
   let disposed = false;
   let frames = 0;
+  let fps: number | undefined;
+  let sampledAt = performance.now();
   let lastFrameAt = Date.now();
   let snapResolve: ((b: Blob | null) => void) | null = null;
 
@@ -553,6 +562,9 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
 
   worker.onmessage = (e: MessageEvent<CompositorMessage>) => {
     if (e.data.type === 'frames') {
+      const now = performance.now();
+      if (now - sampledAt >= 500) fps = Math.round(((e.data.count - frames) * 1000) / (now - sampledAt));
+      sampledAt = now;
       if (e.data.count !== frames) lastFrameAt = Date.now();
       debug.frames += e.data.count - frames;
       frames = e.data.count;
@@ -572,6 +584,7 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
   return {
     track: generator,
     lastFrameAt: () => lastFrameAt,
+    fps: () => fps,
     snapshot(width) {
       return new Promise<Blob | null>((resolve) => {
         snapResolve?.(null);

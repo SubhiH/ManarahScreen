@@ -53,7 +53,7 @@ How it works: the display page (open in Chrome **on the display PC**, at `http:/
 1. `npm install` on the display PC (downloads FFmpeg via `ffmpeg-static`). Run it again after an update that adds a package (the QR code needs `qrcode-generator`).
 2. **Facebook Page** (optional): connect the Page so each stream goes live on it by itself (below). Or use a stream key: facebook.com/live/producer → your Page → Streaming software → Advanced settings → turn on *Persistent stream key*, and paste the server URL and stream key into Admin → Live Stream → Facebook Page. With a key, someone has to press Go live in Live Producer every time.
 3. **YouTube** (optional): either paste the stream key from YouTube Studio (title and privacy then come from YouTube Studio), or connect the YouTube account so Admin chooses them (below).
-4. Under *On the picture*, upload the logo and pick the banner style (Classic, or Rounded like a name tag) and colour. The preview at the top of the tab shows what viewers will see.
+4. Under *On the picture*, upload the logo and pick the banner style (Classic, or Rounded like a name tag) and colour. The local preview refreshes once a second. Use the platform links to check playback.
 
 ### Connect YouTube (title and public / unlisted / private from Admin)
 
@@ -61,7 +61,7 @@ With the account connected, every stream becomes its own YouTube video with the 
 
 1. console.cloud.google.com, signed in with the Google account that manages the channel → create a project (any name).
 2. APIs & Services → Library → **YouTube Data API v3** → Enable.
-3. OAuth consent screen (Google Auth Platform): user type **External**, app name and your email. Under *Audience* press **Publish app** ("In production"). Otherwise Google signs you out every 7 days. No review is needed for your own use.
+3. OAuth consent screen (Google Auth Platform): user type **External**, app name and your email. Under *Audience*, check the publishing status. [Google limits refresh tokens for this scope to seven days](https://developers.google.com/identity/protocols/oauth2#expiration) when an external app is in Testing. For longer access, select **Publish app** and reconnect YouTube in Admin.
 4. *Clients* → Create client → type **Desktop app**. Paste the client ID and secret into Admin → Live Stream → YouTube and press Save.
 5. Press **Connect YouTube account**, sign in, pick the masjid's channel, and allow access. Google will say the app isn't verified: choose Advanced → Go to *(app name)*.
    - Best done in Chrome on the display PC: the last page says "YouTube connected".
@@ -72,14 +72,14 @@ Each stream uses about 150 of the 10,000 free daily API units. If creating the b
 
 ### Connect Facebook (goes live on the Page by itself, with the title)
 
-With the Page connected, every stream becomes its own live video on the Page with the stream title (the second line becomes the post's text). Facebook publishes it as soon as the video arrives, so there's nothing to press in Facebook. Stop ends it, and it stays on the Page as a video. A stream that never received video is deleted.
+With the Page connected, ManarahScreen requests a live video with the stream title and second line. Admin checks the video status and looks for its ID in the Page’s [recent published posts](https://developers.facebook.com/docs/graph-api/reference/page/published_posts). Check the link with a viewer account to confirm the audience. Stop ends the live video.
 
 You log in with your own Facebook account, the one that manages the Page. The display PC keeps only the Page's own access token, in `data/app.db`. It can act only as the Page, can't post to your profile, and doesn't expire. Remove it any time in Facebook → Settings → Business integrations, or with Disconnect in Admin.
 
 1. developers.facebook.com, logged in with your Facebook account (the one that manages the Page). Register as a developer if asked.
 2. My Apps → **Create app**. Name it (e.g. "Masjid Stream"; "Facebook" and "FB" aren't allowed in the name) → Next. Use cases: **Other** → Next. App type: **Business** → Next. Business portfolio: *I don't want to connect a business portfolio yet* → Create app.
 3. App settings → **Basic**: paste the **App ID** and **App secret** into Admin → Live Stream → Facebook Page and press Save. On Meta's page, fill in a **Privacy policy URL** (any page of the masjid's website) and a **Category**, then Save changes.
-4. Switch **App mode** from Development to **Live**. In Development mode only you would see the live videos. If Meta asks for more first (an icon, a data deletion URL), add them on the same Basic page.
+4. Switch **App mode** from Development to **Live**. Also check the audience of the Page post. If Meta asks for more first (an icon, a data deletion URL), add them on the same Basic page.
 5. **Graph API Explorer** (developers.facebook.com/tools/explorer): *Meta App* = your app, *User or Page* = **Get User Access Token**. Add `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`, `business_management` (needed when a business portfolio owns the Page), and `publish_video` if it's offered. Press **Generate Access Token**, continue as yourself and tick the masjid's Page (and its business, if asked).
 6. Copy the token (starts with `EAA`) into Admin and press **Connect Facebook Page**. That token lasts only an hour or two; the server swaps it straight away for the Page's own token. If you manage several Pages, Admin asks which one.
 7. Facebook only lets apps go live on a Page with at least 100 followers, from an account at least 60 days old.
@@ -117,18 +117,18 @@ Admins can ask Muse in WhatsApp to start the stream now, stop it now, or schedul
 
 Under the Go live button:
 
-- **Before going live:** whether the display page is open on the display PC, YouTube is linked (and which channel and privacy), and the Facebook Page is linked (or has a stream key). FFmpeg shows up only if it can't run.
+- **Before going live:** whether the display page is open on the display PC, the saved YouTube connection can supply an access token (and which channel and privacy are selected), and the Facebook Page is linked (or has a stream key). FFmpeg shows up only if it can't run.
 - **Preview:** the display PC's camera, refreshed every second, with the banner, logo and QR code drawn on it by the same code the stream uses, and the mic's level. It shows whenever the Live Stream tab is open: before going live the display PC opens the camera just for it.
 - **While live:**
-  - **Video:** coming in from the display, with its frame rate.
-  - **Upload:** whether the internet upload keeps up with every platform, and at what quality.
+  - **Video:** camera feed frame rate when available and FFmpeg’s encoding rate. A low camera rate can produce choppy motion even with 30 fps output.
+  - **Upload:** how far video is queued for each destination and the current encoding quality.
   - **Sound:** the mic's level, as a meter. The row turns amber after 20 seconds of quiet. That's normal between talks; if someone is speaking, check the mic and the mixer.
-  - **Facebook:** with the Page connected, Admin asks Facebook every 20 seconds whether the live video is on the Page. It flags one that hasn't appeared after 90 seconds, or one ended on Facebook. With a stream key, it shows whether Facebook accepted the video, with a link to Live Producer.
+  - **Facebook:** with the Page connected, Admin checks Facebook every 20 seconds and shows whether a matching post appears among the Page’s 25 most recent published posts. A missing match or failed lookup leaves publication unconfirmed. With a stream key, follow the link to Live Producer and press **Go live**.
   - **YouTube:** with the account connected, Admin asks YouTube itself every 20 seconds whether the broadcast is on air and how good the signal is, and shows any problem YouTube reports. That includes a broadcast ended in YouTube Studio, or one that hasn't started after 90 seconds.
 
 ### Notes
 
-- Upload: the display PC sends one copy per platform, about 3.5 Mbit/s each at 720p (5 at 1080p). If the upload here can't keep up (a platform falls about 8 seconds behind), the quality steps down to fit what it manages, with a pause of a few seconds for viewers. The **Upload** check shows this. The measured upload is remembered, so the next stream starts at a quality that fits; after a stream that keeps up for 10 minutes, the next one tries a step higher. *Quality* → **Start at full quality next time** forgets it.
+- Each stream starts at the selected quality. Allow about 3.5 Mbit/s per platform at 720p or 5 at 1080p. A stalled destination reconnects independently. If video continues to queue, quality can drop for the rest of that stream, causing a short pause.
 - If the server restarts while streaming, it resumes on its own (on the same YouTube video and Facebook live video when they're connected).
 - If the display has no microphone, the stream carries silence (platforms expect a sound track) and the Sound check says so.
 - If the camera or recording freezes, the display restarts the recording by itself within about 10 seconds.

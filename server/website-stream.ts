@@ -268,7 +268,7 @@ async function act(
     if (title) saveSettings({ streamTitle: title, streamSubtitle: subtitle });
     goLive('website');
     const o = streamOverview();
-    const names = o.destinations.map((d) => d.label);
+    const names = o.destinations.filter((d) => d.state !== 'error').map((d) => d.label);
     return {
       status: 'done',
       message:
@@ -289,7 +289,7 @@ const STATE_WORDS = {
   preparing: 'getting ready',
   idle: 'waiting for video',
   connecting: 'connecting',
-  live: 'live',
+  live: 'sending, publication unconfirmed',
   retrying: 'reconnecting',
   error: 'not sending',
 } as const;
@@ -302,10 +302,16 @@ function stateMessage(): string {
     DateTime.fromMillis(ms, { zone: s.timezone }).toFormat(withDay ? 'ccc d LLL, h:mm a' : 'h:mm a');
   const parts: string[] = [];
   if (o.on) {
-    if (!o.displayOpen) parts.push("Live, but the display page isn't open on the display PC");
-    else if (!o.receiving) parts.push('Live, waiting for video from the display');
+    if (!o.displayOpen) parts.push("The display page isn't open on the display PC");
+    else if (!o.receiving) parts.push('Waiting for video from the display');
     for (const d of o.destinations) {
-      parts.push(`${d.label}: ${STATE_WORDS[d.state]}${d.state === 'error' && d.message ? ` (${d.message})` : ''}`);
+      let state: string = STATE_WORDS[d.state];
+      if (d.state === 'live') {
+        if (d.id === 'youtube' && o.youtube.health?.broadcast === 'live') state = 'on air';
+        if (d.id === 'facebook' && o.facebook.health?.post === 'published') state = 'live post on Page';
+        if (d.id === 'facebook' && !o.facebook.viaPage) state = 'check Live Producer';
+      }
+      parts.push(`${d.label}: ${state}${d.state === 'error' && d.message ? ` (${d.message})` : ''}`);
     }
     if (o.schedule.current) parts.push(`scheduled until ${when(o.schedule.current.end, false)}`);
   } else {

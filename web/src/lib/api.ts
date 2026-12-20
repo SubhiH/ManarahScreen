@@ -183,7 +183,6 @@ export const api = {
     }),
   adminYoutubeDisconnect: () => j<{ ok: true }>('/api/admin/youtube/disconnect', { method: 'POST' }),
   adminWebsiteStream: () => j<WebsiteStreamStatus>('/api/admin/website-stream'),
-  adminStreamUploadReset: () => j<StreamStatus>('/api/admin/stream/upload-reset', { method: 'POST' }),
   adminFacebookConnect: (token: string) =>
     j<{ connected: true; pageName: string } | { choose: { id: string; name: string }[] }>(
       '/api/admin/facebook/connect',

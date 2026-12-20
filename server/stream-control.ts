@@ -1,7 +1,6 @@
 import { DateTime } from 'luxon';
 import { cacheRead, cacheWrite, getSettings, saveSettings, SettingsShape, type StreamSlot } from './db';
 import {
-  facebookConnected,
   facebookEndLeftover,
   facebookEndLive,
   facebookHealth,
@@ -10,10 +9,9 @@ import {
   facebookUpdateTitle,
   type FacebookHealth,
 } from './facebook';
-import { Streamer, StreamStatus } from './stream';
+import { type DestinationId, Streamer, StreamStatus } from './stream';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
 import {
-  youtubeConnected,
   youtubeEndBroadcast,
   youtubeEndLeftover,
   youtubeHealth,
@@ -33,13 +31,7 @@ import {
  * saved stream key.
  */
 
-/** The upload here, as measured the last time it couldn't keep up, so the next stream starts at a quality that fits. */
-const UPLOAD_KEY = 'stream:upload';
-type UploadMeasure = { kbps: number; at: number };
-
-export const streamer = new Streamer({
-  onUploadMeasured: (kbps) => cacheWrite<UploadMeasure>(UPLOAD_KEY, { kbps, at: Date.now() }),
-});
+export const streamer = new Streamer();
 
 const APPLIED_KEY = 'stream-schedule:applied-edge';
 const TICK_MS = 5_000;
@@ -95,18 +87,22 @@ export type StreamOverview = StreamStatus & {
 /** Throws with a message for the admin when there is nowhere to stream to. */
 export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
   const s = getSettings();
-  const facebookApi = s.streamFacebookEnabled && facebookConnected();
+  const fb = facebookStatus();
+  const yt = youtubeStatus();
+  const facebookApi = s.streamFacebookEnabled && fb.connected;
   const facebookKey = s.streamFacebookEnabled && !!s.streamFacebookKey.trim();
-  const youtubeApi = s.streamYoutubeEnabled && youtubeConnected();
+  const youtubeApi = s.streamYoutubeEnabled && yt.connected;
   const youtubeKey = s.streamYoutubeEnabled && !!s.streamYoutubeKey.trim();
   if (!facebookApi && !facebookKey && !youtubeApi && !youtubeKey) {
+    if (s.streamYoutubeEnabled && yt.problem) throw new Error(yt.problem);
+    if (s.streamFacebookEnabled && fb.problem) throw new Error(fb.problem);
     throw new Error('Turn on YouTube or Facebook below and connect it (or add its stream key) first.');
   }
   endBroadcast();
   const gen = ++generation;
   youtubeNote = undefined;
   facebookNote = undefined;
-  streamer.start(s.streamQuality, cacheRead<UploadMeasure | null>(UPLOAD_KEY)?.value?.kbps);
+  streamer.start(s.streamQuality);
   saveSettings({ streamOn: true });
   console.log(`[stream] go live (${from}): "${s.streamTitle}"`);
 
@@ -119,7 +115,10 @@ export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
     );
     void prepareFacebook(gen, s, from === 'resume');
   } else if (facebookKey) {
+    facebookNote = fb.problem;
     streamer.setDestination({ id: 'facebook', label: 'Facebook', url: s.streamFacebookUrl, key: s.streamFacebookKey });
+  } else if (s.streamFacebookEnabled) {
+    streamer.setDestinationState('facebook', 'Facebook', 'error', fb.problem ?? 'Connect the Page under Setup.');
   }
   if (youtubeApi) {
     streamer.setDestinationState(
@@ -130,7 +129,10 @@ export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
     );
     void prepareYoutube(gen, s, from === 'resume');
   } else if (youtubeKey) {
+    youtubeNote = yt.problem;
     streamer.setDestination({ id: 'youtube', label: 'YouTube', url: s.streamYoutubeUrl, key: s.streamYoutubeKey });
+  } else if (s.streamYoutubeEnabled) {
+    streamer.setDestinationState('youtube', 'YouTube', 'error', yt.problem ?? 'Connect the channel under Setup.');
   }
 }
 
@@ -233,18 +235,20 @@ export async function setStreamTitle(title: string, subtitle: string): Promise<s
   return problems.length ? `Saved, but ${problems.join('; ')}` : undefined;
 }
 
-/**
- * While we're sending to a broadcast we created, asks YouTube every 20s
- * whether it's on air and how the video arrives — the check that viewers
- * actually see it, beyond YouTube accepting the connection.
- */
+/** A reconnect starts a new upload. Discard reports from the previous one. */
+function sendingSince(id: DestinationId, status = streamer.status()) {
+  if (!status.receiving) return;
+  return status.destinations.find((d) => d.id === id && d.state === 'live')?.liveSince;
+}
+
 async function checkYoutubeHealth() {
   const id = broadcastId;
-  const sending = streamer.status().destinations.some((d) => d.id === 'youtube' && d.state === 'live');
+  const sending = sendingSince('youtube');
   if (!id || !sending) {
     health = null;
     return;
   }
+  if (health && health.checkedAt < sending) health = null;
   if (healthBusy || (health && Date.now() - health.checkedAt < HEALTH_MS)) return;
   healthBusy = true;
   const gen = generation;
@@ -255,7 +259,7 @@ async function checkYoutubeHealth() {
     } catch (e) {
       report = { error: e instanceof Error ? e.message : String(e), checkedAt: Date.now() };
     }
-    if (gen !== generation || broadcastId !== id) return;
+    if (gen !== generation || broadcastId !== id || sendingSince('youtube') !== sending) return;
     const starting = ['created', 'ready', 'testStarting', 'testing', 'liveStarting'].includes(report.broadcast ?? '');
     report.startingSince = starting ? (health?.startingSince ?? report.checkedAt) : undefined;
     if (report.broadcast !== health?.broadcast && report.broadcast) {
@@ -267,14 +271,15 @@ async function checkYoutubeHealth() {
   }
 }
 
-/** Like checkYoutubeHealth, for the Facebook live video (one API call every 20s). */
+/** Ask about the video and, once live, check the Page post. */
 async function checkFacebookHealth() {
   const id = facebookLiveId;
-  const sending = streamer.status().destinations.some((d) => d.id === 'facebook' && d.state === 'live');
+  const sending = sendingSince('facebook');
   if (!id || !sending) {
     facebookReport = null;
     return;
   }
+  if (facebookReport && facebookReport.checkedAt < sending) facebookReport = null;
   if (facebookBusy || (facebookReport && Date.now() - facebookReport.checkedAt < HEALTH_MS)) return;
   facebookBusy = true;
   const gen = generation;
@@ -285,11 +290,16 @@ async function checkFacebookHealth() {
     } catch (e) {
       report = { error: e instanceof Error ? e.message : String(e), checkedAt: Date.now() };
     }
-    if (gen !== generation || facebookLiveId !== id) return;
+    if (gen !== generation || facebookLiveId !== id || sendingSince('facebook') !== sending) return;
     report.startingSince =
       report.status === 'UNPUBLISHED' ? (facebookReport?.startingSince ?? report.checkedAt) : undefined;
-    if (report.status !== facebookReport?.status && report.status) {
-      console.log(`[stream] Facebook says the live video is ${report.status}`);
+    if (
+      report.status !== facebookReport?.status ||
+      report.post !== facebookReport?.post ||
+      report.error !== facebookReport?.error ||
+      report.postError !== facebookReport?.postError
+    ) {
+      console.log(`[stream] Facebook: ${report.status ?? report.error ?? 'unknown'}, Page post: ${report.post ?? report.postError ?? 'unchecked'}`);
     }
     facebookReport = report;
   } finally {
@@ -306,10 +316,9 @@ export function facebookLiveInUse(): boolean {
   );
 }
 
-/** Admin: forget the measured upload, so the next stream starts at the chosen quality again. */
+/** Older Admin tabs can still clear their legacy estimate. New streams ignore it. */
 export function forgetUpload() {
-  cacheWrite(UPLOAD_KEY, null);
-  streamer.forgetUpload();
+  cacheWrite('stream:upload', null);
 }
 
 /* ---------- which display is sending ---------- */
@@ -323,19 +332,24 @@ export function streamOverview(): StreamOverview {
   const s = getSettings();
   const now = Date.now();
   const status = streamer.status();
+  const youtubeSince = sendingSince('youtube', status);
+  const facebookSince = sendingSince('facebook', status);
   return {
     ...status,
-    uploadKbps: status.uploadKbps ?? cacheRead<UploadMeasure | null>(UPLOAD_KEY)?.value?.kbps,
     title: s.streamTitle,
     subtitle: s.streamSubtitle,
     displayOpen: now - localDisplaySeen < DISPLAY_SEEN_MS,
     otherDisplay: remoteDisplay && now - remoteDisplay.at < DISPLAY_SEEN_MS ? remoteDisplay.ip : undefined,
-    youtube: { ...youtubeStatus(), note: youtubeNote, health: health ?? undefined },
+    youtube: {
+      ...youtubeStatus(),
+      note: youtubeNote,
+      health: health && youtubeSince && health.checkedAt >= youtubeSince ? health : undefined,
+    },
     facebook: {
       ...facebookStatus(),
       viaPage: facebookLiveId !== null || undefined,
       note: facebookNote,
-      health: facebookReport ?? undefined,
+      health: facebookReport && facebookSince && facebookReport.checkedAt >= facebookSince ? facebookReport : undefined,
     },
     engine: streamer.ffmpegStatus(),
     schedule: { ...streamScheduleInfo(withWebsiteSlots(s), DateTime.now().setZone(s.timezone)), note: scheduleNote },

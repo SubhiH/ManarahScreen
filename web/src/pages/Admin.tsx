@@ -770,13 +770,10 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
       <FacebookCard s={s} save={save} st={st} />
       <WebsiteRequestsCard s={s} save={save} />
 
-      <CollapsibleCard
-        title="Quality"
-        summary={st?.uploadKbps ? `${s.streamQuality} at most · upload here about ${fmtMbps(st.uploadKbps)}` : s.streamQuality}
-      >
+      <CollapsibleCard title="Quality" summary={s.streamQuality}>
         <Field
           label="Resolution"
-          hint="The best quality to send. The display PC uploads one copy per platform: 720p needs about 3.5 Mbit/s of upload for each, 1080p about 5. If the upload here can't keep up, the quality is lowered automatically. Applies the next time the stream starts."
+          hint="Each stream starts at the selected resolution. Allow about 3.5 Mbit/s per platform at 720p or 5 at 1080p. If video keeps falling behind, quality drops for that stream only."
         >
           <div className="flex gap-2">
             {(['720p', '1080p'] as const).map((q) => (
@@ -796,31 +793,8 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
             ))}
           </div>
         </Field>
-        {st?.uploadKbps !== undefined && <UploadMemory kbps={st.uploadKbps} />}
       </CollapsibleCard>
     </>
-  );
-}
-
-/** The upload measured during an earlier stream, which sets where the next one starts. */
-function UploadMemory({ kbps }: { kbps: number }) {
-  const qc = useQueryClient();
-  const resetM = useMutation({
-    mutationFn: () => api.adminStreamUploadReset(),
-    onSuccess: (next) => qc.setQueryData(['admin-stream'], next),
-  });
-  return (
-    <div className="flex flex-col gap-2 rounded-md bg-theme-bg/60 p-3 text-sm text-theme-text-dim">
-      <span>
-        A stream here couldn't keep up, and the upload measured about <b>{fmtMbps(kbps)}</b> in total. Streams now
-        start at a quality that fits it. After a stream that keeps up for 10 minutes, the next one tries a step higher.
-      </span>
-      <div>
-        <button type="button" onClick={() => resetM.mutate()} disabled={resetM.isPending} className={btnSecondary}>
-          Start at full quality next time
-        </button>
-      </div>
-    </div>
   );
 }
 
@@ -924,6 +898,10 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
       />
       {!s.streamYoutubeEnabled ? (
         <StatusRow tone="off" label="YouTube" text="Off" />
+      ) : yt.connected && yt.checking ? (
+        <StatusRow tone="wait" label="YouTube" text="Checking access with Google…" />
+      ) : yt.connected && yt.checkError ? (
+        <StatusRow tone="wait" label="YouTube" text={`Couldn’t check access. ${yt.checkError}`} />
       ) : yt.connected ? (
         <StatusRow
           tone="ok"
@@ -969,12 +947,13 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
 
 /** While live: is the video coming in, is there sound, and do the platforms have it? */
 function LiveChecks({ st }: { st: StreamStatus }) {
+  const slowVideo = (st.sourceFps ?? 30) < 20 || parseFloat(st.encoder.speed ?? '') < 0.9;
   return (
     <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
       {!st.receiving && st.encoder.error ? (
         <StatusRow tone="bad" label="Video" text={st.encoder.error} />
       ) : (
-        <StatusRow tone={st.receiving ? 'ok' : 'wait'} label="Video" text={sourceText(st)} />
+        <StatusRow tone={st.receiving && !slowVideo ? 'ok' : 'wait'} label="Video" text={sourceText(st)} />
       )}
       {st.receiving && st.sourceError && <span className="text-xs text-amber-400">{st.sourceError}</span>}
       {st.receiving && <SoundCheck st={st} />}
@@ -982,6 +961,7 @@ function LiveChecks({ st }: { st: StreamStatus }) {
       {st.destinations.map((d) => {
         const c = lagging(destinationCheck(d, st), d);
         // With a stream key, someone has to publish it in Live Producer.
+        const pageLink = d.id === 'facebook' ? st.facebook.health?.watchUrl : undefined;
         const producer = d.id === 'facebook' && d.state === 'live' && !st.facebook.viaPage;
         return (
           <StatusRow
@@ -989,8 +969,8 @@ function LiveChecks({ st }: { st: StreamStatus }) {
             tone={c.tone}
             label={d.label}
             text={c.text}
-            link={producer ? 'https://www.facebook.com/live/producer' : d.watchUrl}
-            linkText={producer ? 'Open Live Producer ↗' : undefined}
+            link={producer ? 'https://www.facebook.com/live/producer' : pageLink ?? d.watchUrl}
+            linkText={producer ? 'Open Live Producer ↗' : pageLink ? 'Open on Facebook ↗' : undefined}
           />
         );
       })}
@@ -1056,6 +1036,7 @@ function UploadCheck({ st }: { st: StreamStatus }) {
   const q = st.quality;
   if (!q) return null;
   const live = st.destinations.filter((d) => d.state === 'live');
+  if (!live.length) return null;
   const behind = Math.max(0, ...live.map((d) => d.behind ?? 0));
   const what = `${q.height}p, ${fmtMbps(q.videoKbps)}${live.length > 1 ? ' to each platform' : ''}`;
   if (q.changing) {
@@ -1072,7 +1053,7 @@ function UploadCheck({ st }: { st: StreamStatus }) {
       <StatusRow
         tone="bad"
         label="Upload"
-        text={`The internet upload here is too slow even at the lowest quality (${behind}s behind). Turn off one platform, or check the internet connection.`}
+        text={`Video is ${behind}s behind even at the lowest quality. Check the connection and the platform status below.`}
       />
     ) : (
       <StatusRow
@@ -1087,7 +1068,7 @@ function UploadCheck({ st }: { st: StreamStatus }) {
       <StatusRow
         tone="ok"
         label="Upload"
-        text={`Keeping up · ${what}. Lowered to fit this internet's upload${st.uploadKbps ? ` (about ${fmtMbps(st.uploadKbps)} in total)` : ''}.`}
+        text={`Keeping up · ${what}. Reduced for this stream.`}
       />
     );
   }
@@ -1097,7 +1078,7 @@ function UploadCheck({ st }: { st: StreamStatus }) {
 /** A platform whose copy is waiting on the upload. */
 function lagging(c: Check, d: StreamDestinationStatus): Check {
   if (d.state !== 'live' || (d.behind ?? 0) < BEHIND_WARN_SECONDS) return c;
-  return { tone: c.tone === 'bad' ? 'bad' : 'wait', text: `${c.text} · ${d.behind}s behind (slow upload)` };
+  return { tone: c.tone === 'bad' ? 'bad' : 'wait', text: `${c.text} · ${d.behind}s queued` };
 }
 
 /** After this long sending without YouTube starting the broadcast, say so. */
@@ -1112,9 +1093,15 @@ function destinationCheck(d: StreamDestinationStatus, st: StreamStatus): Check {
   const since = d.liveSince ? fmtDuration((Date.now() - d.liveSince) / 1000) : '';
   if (d.id === 'facebook') return facebookCheck(st.facebook, since);
   const health = st.youtube.health;
-  // YouTube with a stream key (no account linked), or not checked yet.
-  if (!health) return { tone: 'ok', text: `YouTube is receiving it${since ? ` · ${since}` : ''}` };
-  if (health.error) return { tone: 'ok', text: `Sending for ${since} · couldn't check with YouTube: ${health.error}` };
+  if (!health) {
+    return {
+      tone: 'wait',
+      text: d.watchUrl
+        ? 'Sending video. Waiting for YouTube to confirm…'
+        : 'Sending with a stream key. Check the broadcast in YouTube Studio.',
+    };
+  }
+  if (health.error) return { tone: 'wait', text: `Couldn’t check the broadcast. ${health.error}` };
   const b = health.broadcast;
   if (b === 'complete' || b === 'revoked' || !b) {
     return {
@@ -1144,10 +1131,7 @@ function destinationCheck(d: StreamDestinationStatus, st: StreamStatus): Check {
 
 function facebookCheck(fb: StreamStatus['facebook'], since: string): Check {
   if (!fb.viaPage) {
-    return {
-      tone: 'ok',
-      text: `Facebook is receiving it${since ? ` · ${since}` : ''}. To publish it, press Go live in Live Producer.`,
-    };
+    return { tone: 'wait', text: 'Sending with a stream key. Press Go live in Live Producer to publish on the Page.' };
   }
   if (fb.problem) {
     return {
@@ -1156,24 +1140,41 @@ function facebookCheck(fb: StreamStatus['facebook'], since: string): Check {
     };
   }
   const h = fb.health;
-  if (!h) return { tone: 'ok', text: `Facebook is receiving it${since ? ` · ${since}` : ''}` };
-  if (h.error) return { tone: 'ok', text: `Sending for ${since} · couldn't check with Facebook: ${h.error}` };
+  if (!h) return { tone: 'wait', text: 'Sending video. Waiting for Facebook to confirm…' };
+  if (h.error) return { tone: 'wait', text: `Couldn’t check the live video. ${h.error}` };
+  const page = fb.pageName ? `“${fb.pageName}”` : 'the Page';
   switch (h.status) {
     case 'LIVE':
-      return { tone: 'ok', text: `On air on the Page${since ? ` · ${since}` : ''}` };
+      if (h.post === 'hidden') {
+        return { tone: 'bad', text: `Facebook reports a hidden post on ${page}. Check its visibility on Facebook.` };
+      }
+      if (h.post === 'published') {
+        return {
+          tone: 'ok',
+          text: `Facebook lists this live post on ${page}. Check the link with a non-admin account to verify who can watch.`,
+        };
+      }
+      if (h.postError) {
+        return { tone: 'wait', text: `Facebook reports LIVE. Couldn’t check posts on ${page}. ${h.postError}` };
+      }
+      return {
+        tone: 'wait',
+        text: `Facebook reports LIVE. No matching recent post found on ${page}. Check Live Producer and the post audience.`,
+      };
     case 'LIVE_STOPPED':
-      return { tone: 'wait', text: "Live on the Page, but Facebook isn't getting the video right now." };
+      return { tone: 'wait', text: "Facebook stopped receiving video." };
     case 'UNPUBLISHED': {
       const waited = h.startingSince ? Date.now() - h.startingSince : 0;
       if (waited > YOUTUBE_SLOW_START_MS) {
         return {
           tone: 'bad',
-          text: `Facebook has the video but still hasn't put it on the Page after ${fmtDuration(waited / 1000)}. Check the Page's Live Producer.`,
+          text: `Facebook still reports an unpublished video after ${fmtDuration(waited / 1000)}. Check the Page's Live Producer.`,
         };
       }
-      return { tone: 'wait', text: 'Facebook has the video and is putting it on the Page (up to a minute)…' };
+      return { tone: 'wait', text: 'Facebook reports an unpublished video. Waiting for the Page post…' };
     }
     case undefined:
+      return { tone: 'wait', text: 'Facebook returned no status. Checking again…' };
     case 'VOD':
     case 'PROCESSING':
       return {
@@ -1181,7 +1182,7 @@ function facebookCheck(fb: StreamStatus['facebook'], since: string): Check {
         text: 'The live video was ended or removed on Facebook, so viewers no longer see it. Stop, then Go live to start a new one.',
       };
     default:
-      return { tone: 'ok', text: `Sending for ${since} · Facebook says ${h.status.toLowerCase().replace(/_/g, ' ')}` };
+      return { tone: 'wait', text: `Sending for ${since} · Facebook says ${h.status.toLowerCase().replace(/_/g, ' ')}` };
   }
 }
 
@@ -1189,9 +1190,9 @@ function sourceText(st: StreamStatus): string {
   if (st.receiving) {
     const speed = parseFloat(st.encoder.speed ?? '');
     return [
-      'Coming in from the display',
-      st.encoder.fps ? `${st.encoder.fps} fps` : '',
-      speed && speed < 0.9 ? `the PC can't keep up (${st.encoder.speed}): try 720p under Quality` : '',
+      st.sourceFps !== undefined ? `Camera feed ${st.sourceFps} fps` : 'Coming in from the display',
+      st.encoder.fps ? `encoder ${st.encoder.fps} fps` : '',
+      speed && speed < 0.9 ? `encoding below real time (${st.encoder.speed})` : '',
     ]
       .filter(Boolean)
       .join(' · ');
@@ -1722,11 +1723,7 @@ function StreamStudio({ s, st }: { s: SettingsState; st?: StreamStatus }) {
             <span className="text-xs text-theme-text-dim">
               {hasPicture ? (
                 <>
-                  {live ? (
-                    <span className="font-semibold text-red-400">● Live: what viewers see</span>
-                  ) : (
-                    <span className="font-semibold text-theme-text/80">Preview from the display PC</span>
-                  )}
+                  <span className="font-semibold text-theme-text/80">Display preview · one image per second</span>
                   {' · '}Drag the banner, logo or QR code to move them, or use the controls under “On the picture”.
                 </>
               ) : (
@@ -2300,11 +2297,13 @@ function YoutubeCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: Str
 
   const summary = !s.streamYoutubeEnabled
     ? { text: 'Off', tone: 'off' as const }
-    : yt?.connected
-      ? { text: `Linked to “${yt.channelTitle ?? 'your channel'}” · ${PRIVACY_TEXT[s.streamYoutubePrivacy]}`, tone: 'ok' as const }
-      : s.streamYoutubeKey
-        ? { text: 'Stream key saved · title comes from YouTube Studio', tone: 'ok' as const }
-        : { text: 'Not set up yet', tone: 'bad' as const };
+    : yt?.problem
+      ? { text: 'Reconnect your YouTube account', tone: 'bad' as const }
+      : yt?.connected
+        ? { text: `Linked to “${yt.channelTitle ?? 'your channel'}” · ${PRIVACY_TEXT[s.streamYoutubePrivacy]}`, tone: 'ok' as const }
+        : s.streamYoutubeKey
+          ? { text: 'Stream key saved · title comes from YouTube Studio', tone: 'ok' as const }
+          : { text: 'Not set up yet', tone: 'bad' as const };
 
   return (
     <CollapsibleCard title="YouTube" summary={summary.text} tone={summary.tone}>
@@ -2356,8 +2355,8 @@ function YoutubeCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: Str
                 <li>APIs &amp; Services → Library → “YouTube Data API v3” → Enable.</li>
                 <li>
                   OAuth consent screen (Google Auth Platform): choose <b>External</b>, give it a name and your email.
-                  Then under Audience press <b>Publish app</b> so it's “In production” — otherwise Google signs you out
-                  every 7 days. No review is needed for your own use.
+                  For this YouTube connection, Google limits Testing access to 7 days. Check <b>Audience</b> and
+                  reconnect after publishing the app.
                 </li>
                 <li>
                   Clients → Create client → Application type <b>Desktop app</b> → Create. Copy the Client ID and Client
@@ -2527,7 +2526,7 @@ function FacebookCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: St
     : fb?.problem
       ? { text: 'Facebook no longer accepts the connection: connect again', tone: 'bad' as const }
       : fb?.connected
-      ? { text: `Linked to “${fb.pageName ?? 'your Page'}” · goes live by itself`, tone: 'ok' as const }
+      ? { text: `Linked to “${fb.pageName ?? 'your Page'}”`, tone: 'ok' as const }
       : s.streamFacebookKey
         ? { text: 'Stream key saved · press Go live in Live Producer each time', tone: 'ok' as const }
         : { text: 'Not set up yet', tone: 'bad' as const };
@@ -2554,9 +2553,8 @@ function FacebookCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: St
               </button>
             </div>
             <div className="text-sm text-theme-text-dim">
-              Each stream becomes a live video on the Page with the stream title (and the second line as its text),
-              and goes out as soon as the video reaches Facebook: nothing to press there. Stop ends it, and it stays on
-              the Page as a video.
+              ManarahScreen requests a live video with the stream title and second line. Check the Facebook row
+              under Go live for the Page post and its link.
             </div>
           </>
         ) : (
@@ -2588,8 +2586,8 @@ function FacebookCard({ s, save, st }: { s: SettingsState; save: SaveFn; st?: St
                   <b>Category</b>, then Save changes.
                 </li>
                 <li>
-                  Switch <b>App mode</b> (top of the app's page) from Development to <b>Live</b>. Until then, only you
-                  would see the live videos. If Meta asks for more first (an icon, a data deletion URL), add them on
+                  Switch <b>App mode</b> (top of the app's page) from Development to <b>Live</b>. Check the post audience
+                  from a viewer account. If Meta asks for more first (an icon, a data deletion URL), add them on
                   the same Basic page; the privacy page's address works for the data deletion URL.
                 </li>
                 <li>

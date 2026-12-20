@@ -141,7 +141,7 @@ export type StreamDestinationStatus = {
   watchUrl?: string;
   /** While live: seconds of video waiting to upload to it. */
   behind?: number;
-  /** While live: how fast its copy really goes out, kbit/s. */
+  /** Rate accepted by the local pusher, kbit/s. */
   sendKbps?: number;
 };
 
@@ -152,13 +152,12 @@ export type StreamStatus = {
   lastChunkAgo: number | null;
   sourceError?: string;
   silentAudio: boolean;
+  sourceFps?: number;
   /** The mic: loudest level in the last second (dBFS) and seconds it has been quiet. */
   sound?: { level: number; quietFor: number };
   encoder: { running: boolean; fps?: number; speed?: string; error?: string };
   /** What goes out to each platform while on; `reduced` = lowered to fit the upload. */
   quality?: { height: number; videoKbps: number; reduced: boolean; changing: boolean; floor: boolean };
-  /** The upload here as last measured when it couldn't keep up (kbit/s in total). */
-  uploadKbps?: number;
   destinations: StreamDestinationStatus[];
   ffmpeg: string;
   title: string;
@@ -168,6 +167,8 @@ export type StreamStatus = {
   youtube: {
     connected: boolean;
     channelTitle?: string;
+    checking?: boolean;
+    checkError?: string;
     connectedAt?: number;
     problem?: string;
     note?: string;
@@ -194,6 +195,9 @@ export type StreamStatus = {
     health?: {
       /** UNPUBLISHED (not out yet), LIVE, LIVE_STOPPED (no video arriving), VOD / PROCESSING (ended)… */
       status?: string;
+      post?: 'published' | 'hidden' | 'unconfirmed';
+      postError?: string;
+      watchUrl?: string;
       error?: string;
       checkedAt: number;
       startingSince?: number;

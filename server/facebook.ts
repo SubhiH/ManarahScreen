@@ -239,11 +239,9 @@ export async function facebookStartLive(opts: {
   const streamUrl = created.secure_stream_url ?? created.stream_url;
   if (!created.id || !streamUrl) throw new FacebookError('Facebook did not return a stream address.');
   cacheWrite<SavedLive>(LIVE_KEY, { id: created.id });
-  const info = await graph<LiveFields>('GET', `/${created.id}`, {
-    fields: 'permalink_url',
-    access_token: auth.pageToken,
-  }).catch(() => null);
-  return { liveId: created.id, ...splitStreamUrl(streamUrl), watchUrl: watchUrl(info?.permalink_url) };
+  // The permalink can arrive later. Start sending immediately and read it
+  // in the health poll once the encoder is running.
+  return { liveId: created.id, ...splitStreamUrl(streamUrl) };
 }
 
 /** Ends the live post (it stays on the Page as a video), or deletes it if no video ever reached it. */
@@ -281,15 +279,60 @@ export async function facebookUpdateTitle(id: string, title: string, description
 }
 
 export type FacebookHealth = {
-  /** UNPUBLISHED (waiting for video), LIVE, LIVE_STOPPED (video stopped), VOD / PROCESSING (ended)… */
   status?: string;
+  watchUrl?: string;
+  post?: 'published' | 'hidden' | 'unconfirmed';
+  postError?: string;
 };
 
-/** Asks Facebook how the live post looks. One API call. */
+type PagePost = {
+  permalink_url?: string;
+  is_hidden?: boolean;
+  attachments?: { data?: { target?: { id?: string } }[] };
+};
+
+function videoId(permalink?: string): string | undefined {
+  if (!permalink) return;
+  try {
+    const url = new URL(permalink, 'https://www.facebook.com');
+    return url.pathname.match(/\/videos\/(?:[^/]+\/)?(\d+)\/?$/)?.[1] ?? url.searchParams.get('v') ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A LIVE encoder session and a published Page post are different observations.
+ * Match the exact video, since scheduled talks often reuse the same title. */
 export async function facebookHealth(id: string): Promise<FacebookHealth> {
   const auth = requireAuth();
-  const v = await graph<LiveFields>('GET', `/${id}`, { fields: 'status', access_token: auth.pageToken });
-  return { status: v.status };
+  const v = await graph<LiveFields>('GET', `/${id}`, {
+    fields: 'status,permalink_url',
+    access_token: auth.pageToken,
+  });
+  const result: FacebookHealth = { status: v.status, watchUrl: watchUrl(v.permalink_url) };
+  if (v.status !== 'LIVE') return result;
+  const ids = new Set([id]);
+  const video = videoId(v.permalink_url);
+  if (video) ids.add(video);
+  try {
+    const posts = await graph<{ data?: PagePost[] }>('GET', `/${auth.pageId}/published_posts`, {
+      fields: 'permalink_url,is_hidden,attachments{target}',
+      limit: '25',
+      access_token: auth.pageToken,
+    });
+    const post = posts.data?.find((item) =>
+      ids.has(videoId(item.permalink_url) ?? '') ||
+      item.attachments?.data?.some((a) => ids.has(a.target?.id ?? '')),
+    );
+    if (!post) return { ...result, post: 'unconfirmed' };
+    return {
+      ...result,
+      post: post.is_hidden ? 'hidden' : 'published',
+      watchUrl: watchUrl(post.permalink_url) ?? result.watchUrl,
+    };
+  } catch (e) {
+    return { ...result, postError: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 /** Facebook allows up to 254 characters. */

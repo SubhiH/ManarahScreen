@@ -64,7 +64,7 @@ import {
   previewStatus,
   wantPreview,
 } from './stream-preview';
-import { youtubeAuthUrl, youtubeDisconnect, youtubeFinishAuth } from './youtube';
+import { checkYoutubeAccess, youtubeAuthUrl, youtubeDisconnect, youtubeFinishAuth } from './youtube';
 import { facebookChoosePage, facebookConnectWithToken, facebookDisconnect, FacebookError } from './facebook';
 import { startWebsiteStream, websiteSettingsChanged, websiteStreamStatus } from './website-stream';
 
@@ -197,7 +197,8 @@ app.get('/api/stream/state', (req, res) => {
   const isSource = on && local && streamer.claimSource(client);
   // Admin is looking at the preview: this display (the one on the PC) sends pictures.
   const preview = local && claimPreview(client);
-  res.json({ on, isSource, preview, overlay: on || preview ? streamOverlay(getSettings()) : null });
+  const settings = on || preview ? getSettings() : null;
+  res.json({ on, isSource, preview, quality: settings?.streamQuality, overlay: settings ? streamOverlay(settings) : null });
 });
 
 app.post(
@@ -251,12 +252,14 @@ app.post(
     // Loudest mic level (dBFS) in this piece, when the display measures it.
     const levelHeader = req.header('x-stream-level');
     const level = levelHeader ? Number(levelHeader) : NaN;
+    const sourceFps = Number(req.header('x-stream-fps'));
     const r = await streamer.acceptChunk(
       {
         client,
         session,
         seq,
         hasAudio: req.header('x-stream-audio') !== '0',
+        sourceFps: Number.isInteger(sourceFps) && sourceFps >= 0 && sourceFps <= 240 ? sourceFps : undefined,
         level: Number.isFinite(level) ? Math.max(-120, Math.min(0, level)) : undefined,
       },
       body,
@@ -797,6 +800,7 @@ app.get('/api/admin/smart-switch', requireAdmin, (_req, res) => {
 });
 
 app.get('/api/admin/stream', requireAdmin, (_req, res) => {
+  if (!streamer.isOn() && getSettings().streamYoutubeEnabled) checkYoutubeAccess();
   res.json(streamOverview());
 });
 

@@ -55,6 +55,9 @@ export class YoutubeError extends Error {}
 const pending = new Map<string, { verifier: string; redirectUri: string; at: number }>();
 let access: { token: string; until: number; refreshToken: string } | null = null;
 
+let refreshing: { refreshToken: string; request: Promise<string> } | undefined;
+let checkFailure: { refreshToken: string; message: string; at: number } | undefined;
+
 function readAuth(): Auth | null {
   const auth = cacheRead<Auth | null>(AUTH_KEY)?.value ?? null;
   // Connected with a different OAuth client than the one now in settings.
@@ -66,6 +69,8 @@ export function youtubeStatus(): {
   connected: boolean;
   channelTitle?: string;
   connectedAt?: number;
+  checking?: boolean;
+  checkError?: string;
   problem?: string;
 } {
   const auth = readAuth();
@@ -75,6 +80,8 @@ export function youtubeStatus(): {
     channelTitle: auth.channelTitle,
     connectedAt: auth.connectedAt,
     problem: auth.problem,
+    checking: refreshing?.refreshToken === auth.refreshToken,
+    checkError: checkFailure?.refreshToken === auth.refreshToken ? checkFailure.message : undefined,
   };
 }
 
@@ -136,11 +143,6 @@ export async function youtubeFinishAuth(returned: { code?: string; state?: strin
   if (!tokens.refresh_token) {
     throw new YoutubeError('Google did not return a long-term token. Press Connect again.');
   }
-  access = {
-    token: tokens.access_token,
-    until: Date.now() + tokens.expires_in * 1000,
-    refreshToken: tokens.refresh_token,
-  };
   const channels = await call<{ items?: { id: string; snippet: { title: string } }[] }>(
     'GET',
     'channels',
@@ -161,6 +163,12 @@ export async function youtubeFinishAuth(returned: { code?: string; state?: strin
     channelTitle: channel.snippet.title,
     connectedAt: Date.now(),
   };
+  access = {
+    token: tokens.access_token,
+    until: Date.now() + tokens.expires_in * 1000,
+    refreshToken: tokens.refresh_token,
+  };
+  checkFailure = undefined;
   cacheWrite(AUTH_KEY, auth);
   return { channelTitle: auth.channelTitle };
 }
@@ -340,6 +348,17 @@ function ingestOf(item: LiveStreamItem) {
 
 /* ---------- HTTP ---------- */
 
+/** Warm up the same credentials used by Go live when Admin opens the stream tab.
+ * A temporary network failure should never disconnect an account. */
+export function checkYoutubeAccess() {
+  const auth = readAuth();
+  if (!auth || auth.problem || refreshing) return;
+  if (checkFailure?.refreshToken === auth.refreshToken && Date.now() - checkFailure.at < 60_000) return;
+  void accessToken().catch((e: Error) => {
+    checkFailure = { refreshToken: auth.refreshToken, message: e.message, at: Date.now() };
+  });
+}
+
 async function accessToken(): Promise<string> {
   const auth = readAuth();
   if (!auth) throw new YoutubeError('YouTube is not connected.');
@@ -347,6 +366,18 @@ async function accessToken(): Promise<string> {
   if (access && access.refreshToken === auth.refreshToken && access.until > Date.now() + 60_000) {
     return access.token;
   }
+  // Health checks, Admin and Go live can ask at the same time.
+  if (refreshing?.refreshToken === auth.refreshToken) return refreshing.request;
+  const request = refreshAccess(auth);
+  refreshing = { refreshToken: auth.refreshToken, request };
+  try {
+    return await request;
+  } finally {
+    if (refreshing?.request === request) refreshing = undefined;
+  }
+}
+
+async function refreshAccess(auth: Auth): Promise<string> {
   const s = getSettings();
   try {
     const t = await tokenRequest({
@@ -355,12 +386,14 @@ async function accessToken(): Promise<string> {
       refresh_token: auth.refreshToken,
       grant_type: 'refresh_token',
     });
+    if (readAuth()?.refreshToken !== auth.refreshToken) throw new YoutubeError('The YouTube connection changed. Try again.');
+    checkFailure = undefined;
     access = { token: t.access_token, until: Date.now() + t.expires_in * 1000, refreshToken: auth.refreshToken };
     return t.access_token;
   } catch (e) {
-    if (e instanceof TokenRevoked) {
+    if (e instanceof TokenRevoked && readAuth()?.refreshToken === auth.refreshToken) {
       const problem =
-        'YouTube access has expired or was removed. Connect again. (If this happens every week, publish the Google Cloud app — see the setup steps.)';
+        'Google rejected the saved YouTube connection (invalid_grant). Reconnect under Setup → YouTube. If this happens weekly, check whether the Google app is in Testing.';
       cacheWrite(AUTH_KEY, { ...auth, problem });
       access = null;
       throw new YoutubeError(problem);
@@ -406,6 +439,7 @@ async function call<T = unknown>(
   token?: string,
 ): Promise<T> {
   const bearer = token ?? (await accessToken());
+  const connection = access?.refreshToken;
   let res: Response;
   try {
     res = await fetch(`${API}/${path}?${new URLSearchParams(query)}`, {
@@ -419,6 +453,12 @@ async function call<T = unknown>(
     });
   } catch {
     throw new YoutubeError('Could not reach YouTube. Check the internet connection.');
+  }
+  if (res.status === 401 && !token && connection && readAuth()?.refreshToken === connection) {
+    // A cached access token can be rejected before its stated expiry. Retry
+    // exactly once, without invalidating a concurrent successful refresh.
+    if (access?.token === bearer) access = null;
+    return call<T>(method, path, query, body, await accessToken());
   }
   if (res.status === 204) return undefined as T;
   const json = (await res.json().catch(() => ({}))) as { error?: GoogleError };
