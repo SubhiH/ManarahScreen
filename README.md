@@ -118,6 +118,7 @@ Admins can ask Muse in WhatsApp to start the stream now, stop it now, or schedul
 Under the Go live button:
 
 - **Before going live:** whether the display page is open on the display PC, the saved YouTube connection can supply an access token (and which channel and privacy are selected), and the Facebook Page is linked (or has a stream key). FFmpeg shows up only if it can't run.
+- **Check connections** tests both linked accounts, including any switched off for the next stream. It refreshes YouTube access, checks the channel and queries the live streams API. It also checks the Facebook Page identity and posting permissions. The test creates no broadcast or post. Verify stream keys, playback and audience visibility during a stream.
 - **Preview:** the display PC's camera, refreshed every second, with the banner, logo and QR code drawn on it by the same code the stream uses, and the mic's level. It shows whenever the Live Stream tab is open: before going live the display PC opens the camera just for it.
 - **While live:**
   - **Video:** camera feed frame rate when available and FFmpeg’s encoding rate. A low camera rate can produce choppy motion even with 30 fps output.

@@ -64,8 +64,8 @@ import {
   previewStatus,
   wantPreview,
 } from './stream-preview';
-import { checkYoutubeAccess, youtubeAuthUrl, youtubeDisconnect, youtubeFinishAuth } from './youtube';
-import { facebookChoosePage, facebookConnectWithToken, facebookDisconnect, FacebookError } from './facebook';
+import { checkYoutubeAccess, testYoutubeConnection, youtubeAuthUrl, youtubeDisconnect, YoutubeError, youtubeFinishAuth } from './youtube';
+import { facebookChoosePage, facebookConnectWithToken, facebookDisconnect, FacebookError, testFacebookConnection } from './facebook';
 import { startWebsiteStream, websiteSettingsChanged, websiteStreamStatus } from './website-stream';
 
 const app = express();
@@ -802,6 +802,21 @@ app.get('/api/admin/smart-switch', requireAdmin, (_req, res) => {
 app.get('/api/admin/stream', requireAdmin, (_req, res) => {
   if (!streamer.isOn() && getSettings().streamYoutubeEnabled) checkYoutubeAccess();
   res.json(streamOverview());
+});
+
+app.post('/api/admin/stream/check/:platform', requireAdmin, async (req, res) => {
+  const { platform } = req.params;
+  if (platform !== 'youtube' && platform !== 'facebook') {
+    res.status(400).json({ error: 'Unknown streaming platform.' });
+    return;
+  }
+  try {
+    const message = await (platform === 'youtube' ? testYoutubeConnection() : testFacebookConnection());
+    res.json({ message, checkedAt: Date.now() });
+  } catch (error) {
+    const known = error instanceof YoutubeError || error instanceof FacebookError;
+    res.status(known ? 400 : 500).json({ error: known ? error.message : 'Could not check the connection. Try again.' });
+  }
 });
 
 /** The preview's status; asking keeps the display sending pictures. */

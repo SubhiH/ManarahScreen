@@ -148,6 +148,8 @@ export const api = {
       liveModeSource: 'manual' | 'schedule' | 'smart';
     }>('/api/admin/smart-switch'),
   adminStream: () => j<StreamStatus>('/api/admin/stream'),
+  adminCheckStreamConnection: (platform: 'youtube' | 'facebook') =>
+    j<{ message: string; checkedAt: number }>(`/api/admin/stream/check/${platform}`, { method: 'POST' }),
   /** Asking keeps the display PC sending preview pictures for a few seconds. */
   adminStreamPreview: () =>
     j<{

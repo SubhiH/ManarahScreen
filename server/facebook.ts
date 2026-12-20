@@ -75,6 +75,43 @@ export function facebookConnected(): boolean {
   return facebookStatus().connected;
 }
 
+type TokenInfo = {
+  app_id?: string;
+  is_valid?: boolean;
+  scopes?: string[];
+  granular_scopes?: { scope: string; target_ids?: string[] }[];
+};
+
+async function inspectToken(token: string, appId: string, secret: string) {
+  const result = await graph<{ data?: TokenInfo }>('GET', '/debug_token', {
+    input_token: token,
+    access_token: `${appId}|${secret}`,
+  });
+  return result.data;
+}
+
+/** Validate the Page identity and permissions without creating a live post. */
+export async function testFacebookConnection(): Promise<string> {
+  const auth = requireAuth();
+  const { facebookAppSecret } = getSettings();
+  if (!facebookAppSecret) throw new FacebookError('Save the Meta app secret under Setup.');
+  const page = await graph<{ id?: string }>('GET', '/me', { fields: 'id', access_token: auth.pageToken });
+  if (page.id !== auth.pageId) {
+    throw new FacebookError('Facebook did not return the saved Page. Reconnect and select the correct Page.');
+  }
+  const info = await inspectToken(auth.pageToken, auth.appId, facebookAppSecret);
+  if (readAuth()?.pageToken !== auth.pageToken) throw new FacebookError('Connection changed. Check again.');
+  if (!info?.is_valid || info.app_id !== auth.appId) {
+    throw new FacebookError('Facebook could not validate the Page token for this app. Reconnect under Setup.');
+  }
+  const missing = ['pages_read_engagement', 'pages_manage_posts'].filter((permission) => {
+    const targets = info.granular_scopes?.find((entry) => entry.scope === permission)?.target_ids;
+    return !info.scopes?.includes(permission) || (targets && !targets.includes(auth.pageId));
+  });
+  if (missing.length) throw new FacebookError(`Reconnect the Page and allow ${missing.join(', ')}.`);
+  return 'Facebook confirmed the Page and its read and posting permissions.';
+}
+
 /**
  * Takes a user token from the Graph API Explorer: checks its permissions,
  * swaps it for a long-lived one, and finds the Pages it manages. With one
@@ -89,22 +126,9 @@ export async function facebookConnectWithToken(
   if (!token || /\s/.test(token)) throw new FacebookError('Paste the access token from the Graph API Explorer.');
 
   // Checks the app ID + secret, and that the token is for this app and has the permissions.
-  let info:
-    | {
-        app_id?: string;
-        is_valid?: boolean;
-        scopes?: string[];
-        /** Per permission, the Pages (target_ids) the person ticked for it. */
-        granular_scopes?: { scope: string; target_ids?: string[] }[];
-      }
-    | undefined;
+  let info: TokenInfo | undefined;
   try {
-    info = (
-      await graph<{ data?: typeof info }>('GET', '/debug_token', {
-        input_token: token,
-        access_token: `${appId}|${secret}`,
-      })
-    ).data;
+    info = await inspectToken(token, appId, secret);
   } catch (e) {
     if (e instanceof FacebookError && e.code !== undefined) {
       throw new FacebookError(

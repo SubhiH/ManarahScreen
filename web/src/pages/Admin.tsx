@@ -879,10 +879,43 @@ function GoLivePanel({ s, st }: { s: SettingsState; st?: StreamStatus }) {
 
 const PRIVACY_TEXT = { public: 'Public', unlisted: 'Unlisted', private: 'Private' } as const;
 
+function useConnectionTest(platform: 'youtube' | 'facebook', connectedAt?: number) {
+  const qc = useQueryClient();
+  const test = useMutation({
+    mutationFn: () => api.adminCheckStreamConnection(platform),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ['admin-stream'] });
+    },
+  });
+  // Discard an old result when an admin connects a different account.
+  const { reset } = test;
+  useEffect(() => reset(), [connectedAt, reset]);
+  return test;
+}
+
+function connectionResult(test: ReturnType<typeof useConnectionTest>, timezone: string): Check {
+  if (test.isPending) return { tone: 'wait', text: 'Checking access…' };
+  if (test.error) return { tone: 'bad', text: test.error.message };
+  if (test.data) {
+    const time = fmtWhen(test.data.checkedAt, timezone);
+    return { tone: 'ok', text: `${test.data.message} Checked ${time}.` };
+  }
+  return { tone: 'off', text: 'Account linked' };
+}
+
 /** Before going live: is everything the stream needs in place? (The preview shows the camera and the mic.) */
 function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
   const yt = st.youtube;
   const fb = st.facebook;
+  const youtubeTest = useConnectionTest('youtube', yt.connectedAt);
+  const facebookTest = useConnectionTest('facebook', fb.connectedAt);
+  const pending = youtubeTest.isPending || facebookTest.isPending;
+  const checkConnections = () => {
+    if (yt.connected) youtubeTest.mutate();
+    if (fb.connected) facebookTest.mutate();
+  };
+  const youtube = connectionResult(youtubeTest, s.timezone);
+  const facebook = connectionResult(facebookTest, s.timezone);
   return (
     <div className="flex flex-col gap-2 rounded-md border border-theme-border/10 bg-theme-bg/50 p-3 text-sm">
       <StatusRow
@@ -896,43 +929,55 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
               : 'Not open. Open http://localhost:4000/ on the display PC.'
         }
       />
-      {!s.streamYoutubeEnabled ? (
-        <StatusRow tone="off" label="YouTube" text="Off" />
-      ) : yt.connected && yt.checking ? (
-        <StatusRow tone="wait" label="YouTube" text="Checking access with Google…" />
-      ) : yt.connected && yt.checkError ? (
-        <StatusRow tone="wait" label="YouTube" text={`Couldn’t check access. ${yt.checkError}`} />
-      ) : yt.connected ? (
-        <StatusRow
-          tone="ok"
-          label="YouTube"
-          text={`“${yt.channelTitle ?? 'your channel'}” · ${PRIVACY_TEXT[s.streamYoutubePrivacy]}`}
-        />
-      ) : s.streamYoutubeKey ? (
-        <StatusRow
-          tone={yt.problem ? 'wait' : 'ok'}
-          label="YouTube"
-          text={yt.problem ? `Stream key, but: ${yt.problem}` : 'Stream key (the title comes from YouTube Studio)'}
-        />
-      ) : (
-        <StatusRow tone="bad" label="YouTube" text={yt.problem ?? 'Not linked: see Setup below'} />
-      )}
-      {!s.streamFacebookEnabled ? (
-        <StatusRow tone="off" label="Facebook" text="Off" />
-      ) : fb.connected ? (
-        <StatusRow tone="ok" label="Facebook" text={`Page “${fb.pageName ?? 'your Page'}”`} />
-      ) : s.streamFacebookKey ? (
-        <StatusRow
-          tone={fb.problem ? 'wait' : 'ok'}
-          label="Facebook"
-          text={
-            fb.problem
-              ? `Stream key, but: ${fb.problem}`
-              : 'Stream key (after going live, press Go live in Live Producer)'
-          }
-        />
-      ) : (
-        <StatusRow tone="bad" label="Facebook" text={fb.problem ?? 'Not linked: see Setup below'} />
+      <div aria-live="polite" className="flex flex-col gap-2">
+        {yt.connected ? (
+          <StatusRow
+            label="YouTube"
+            tone={yt.checking || yt.checkError ? 'wait' : youtube.tone}
+            text={`“${yt.channelTitle ?? 'your channel'}” · ${s.streamYoutubeEnabled ? PRIVACY_TEXT[s.streamYoutubePrivacy] : 'Off'}`}
+          >
+            <span>{yt.checking ? 'Checking access with Google…' : yt.checkError ?? youtube.text}</span>
+          </StatusRow>
+        ) : (
+          <StatusRow
+            label="YouTube"
+            tone={!s.streamYoutubeEnabled ? 'off' : s.streamYoutubeKey ? 'wait' : 'bad'}
+            text={[
+              !s.streamYoutubeEnabled && 'Off',
+              yt.problem,
+              s.streamYoutubeKey && 'Stream key saved. Verify delivery in YouTube Studio during a stream.',
+              s.streamYoutubeEnabled && !yt.problem && !s.streamYoutubeKey && 'Connect a channel under Setup.',
+            ].filter(Boolean).join(' ')}
+          />
+        )}
+        {fb.connected ? (
+          <StatusRow
+            label="Facebook"
+            tone={facebook.tone}
+            text={`Page “${fb.pageName ?? 'your Page'}”${s.streamFacebookEnabled ? '' : ' · Off'}`}
+          >
+            <span>{facebook.text}</span>
+          </StatusRow>
+        ) : (
+          <StatusRow
+            label="Facebook"
+            tone={!s.streamFacebookEnabled ? 'off' : s.streamFacebookKey ? 'wait' : 'bad'}
+            text={[
+              !s.streamFacebookEnabled && 'Off',
+              fb.problem,
+              s.streamFacebookKey && 'Stream key saved. Verify delivery and press Go live in Live Producer.',
+              s.streamFacebookEnabled && !fb.problem && !s.streamFacebookKey && 'Connect a Page under Setup.',
+            ].filter(Boolean).join(' ')}
+          />
+        )}
+      </div>
+      {(yt.connected || fb.connected) && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className={btnSecondary} disabled={pending} onClick={checkConnections}>
+            {pending ? 'Checking…' : 'Check connections'}
+          </button>
+          <span className="text-xs text-theme-text-dim">Checks linked accounts without going live.</span>
+        </div>
       )}
       {(!st.engine || !st.engine.ok) && (
         <StatusRow
@@ -1084,7 +1129,7 @@ function lagging(c: Check, d: StreamDestinationStatus): Check {
 /** After this long sending without YouTube starting the broadcast, say so. */
 const YOUTUBE_SLOW_START_MS = 90_000;
 
-type Check = { tone: 'ok' | 'wait' | 'bad'; text: string };
+type Check = { tone: 'ok' | 'wait' | 'bad' | 'off'; text: string };
 
 function destinationCheck(d: StreamDestinationStatus, st: StreamStatus): Check {
   if (d.state !== 'live') {

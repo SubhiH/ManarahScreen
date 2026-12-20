@@ -89,6 +89,23 @@ export function youtubeConnected(): boolean {
   return youtubeStatus().connected;
 }
 
+/** Exercise the saved grant even when the current access token is still valid. */
+export async function testYoutubeConnection(): Promise<string> {
+  const auth = readAuth();
+  if (!auth) throw new YoutubeError('Connect a YouTube channel under Setup.');
+  const token = await accessToken(true);
+  const [channels, streams] = await Promise.all([
+    call<{ items?: { id: string }[] }>('GET', 'channels', { part: 'id', mine: 'true' }, undefined, token),
+    call<{ items?: unknown[] }>('GET', 'liveStreams', { part: 'id', mine: 'true', maxResults: '1' }, undefined, token),
+  ]);
+  if (readAuth()?.refreshToken !== auth.refreshToken) throw new YoutubeError('Connection changed. Check again.');
+  if (!channels.items?.some((channel) => channel.id === auth.channelId)) {
+    throw new YoutubeError('YouTube did not return the saved channel. Reconnect and select the correct channel.');
+  }
+  if (!Array.isArray(streams.items)) throw new YoutubeError('YouTube returned an incomplete response. Check again.');
+  return 'Google renewed access. YouTube confirmed the channel and live stream API access.';
+}
+
 /* ---------- connecting ---------- */
 
 /** The Google sign-in page to open. `redirectUri` must be a loopback address of this server. */
@@ -359,11 +376,11 @@ export function checkYoutubeAccess() {
   });
 }
 
-async function accessToken(): Promise<string> {
+async function accessToken(forceRefresh = false): Promise<string> {
   const auth = readAuth();
   if (!auth) throw new YoutubeError('YouTube is not connected.');
   if (auth.problem) throw new YoutubeError(auth.problem);
-  if (access && access.refreshToken === auth.refreshToken && access.until > Date.now() + 60_000) {
+  if (!forceRefresh && access && access.refreshToken === auth.refreshToken && access.until > Date.now() + 60_000) {
     return access.token;
   }
   // Health checks, Admin and Go live can ask at the same time.
