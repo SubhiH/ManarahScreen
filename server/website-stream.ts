@@ -1,4 +1,5 @@
 import { DateTime } from 'luxon';
+import { streamEvent, streamFailure } from './stream-log';
 import { cacheRead, cacheWrite, getSettings, saveSettings } from './db';
 import {
   goLive,
@@ -175,14 +176,20 @@ async function checkIn(): Promise<boolean> {
   }
   if (Array.isArray(data.schedule)) applySchedule(data.schedule);
   const acted = Array.isArray(data.commands) ? await handleCommands(data.commands) : false;
-  if (state.error) console.log('[website] checking in again');
+  if (state.error) {
+    streamEvent('website.recovered');
+    console.log('[website] checking in again');
+  }
   state = { lastOkAt: Date.now() };
   return acted;
 }
 
 /** Logs a problem only when it changes, not on every check-in. */
 function fail(error: string, keyRejected = false) {
-  if (error !== state.error) console.warn(`[website] ${error}`);
+  if (error !== state.error) {
+    streamEvent('website.error', { reason: streamFailure(error), keyRejected });
+    console.warn(`[website] ${error}`);
+  }
   state = { lastOkAt: state.lastOkAt, error, keyRejected: keyRejected || undefined };
 }
 
@@ -236,6 +243,7 @@ async function handleCommands(raw: unknown[]): Promise<boolean> {
       ? await act(action, title, clean(c.subtitle, STREAM_SUBTITLE_MAX))
       : { status: 'failed' as const, message: CONTROL_OFF };
     const message = r.message.slice(0, MESSAGE_MAX);
+    streamEvent('website.command', { action: action === 'start' || action === 'stop' ? action : 'unknown', status: r.status });
     cacheWrite(OUTBOX_KEY, [...outbox(), { id: c.id, status: r.status, message }].slice(-OUTBOX_MAX));
     recent = [
       { id: c.id, action, title, requestedBy: by, at: Date.now(), status: r.status, message },

@@ -67,7 +67,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
     let tracks: MediaStreamTrack[] = [];
     let session = '';
     let seq = 0;
-    let queue: Blob[] = [];
+    let queue: { data: Blob; queuedAt: number }[] = [];
     let sending = false;
     let blockedUntil = 0;
     let hasAudio = true;
@@ -112,6 +112,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
 
     const restartSoon = (why: string, wait = RESTART_MS) => {
       console.warn(`[stream] ${why} — recording again shortly`);
+      if (running && wait !== BUSY_WAIT_MS) void report(why);
       debug.restarts = [...debug.restarts.slice(-9), `${new Date().toLocaleTimeString()} ${why}`];
       stopRecording();
       blockedUntil = Date.now() + wait;
@@ -140,7 +141,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
         }
         debug.bytes += e.data.size;
         lastData = Date.now();
-        queue.push(e.data);
+        queue.push({ data: e.data, queuedAt: performance.now() });
         if (queue.length > MAX_QUEUE) restartSoon('the server fell behind');
         else void pump();
       };
@@ -198,11 +199,12 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
                 'X-Stream-Client': client,
                 'X-Stream-Session': mine,
                 'X-Stream-Seq': String(seq),
+                'X-Stream-Queue-Ms': String(Math.round(performance.now() - piece.queuedAt)),
                 'X-Stream-Audio': hasAudio ? '1' : '0',
                 ...(fps !== undefined ? { 'X-Stream-FPS': String(fps) } : {}),
                 ...(level !== undefined ? { 'X-Stream-Level': level.toFixed(1) } : {}),
               },
-              body: piece,
+              body: piece.data,
             });
           } catch {
             if (session === mine) restartSoon('could not reach the server');

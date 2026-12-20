@@ -764,6 +764,11 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
   return (
     <>
       <StreamStudio s={s} st={st} />
+      <div className="mb-5 flex flex-wrap items-center gap-3 text-sm text-theme-text-dim">
+        <a className={btnSecondary} href="/api/admin/stream/logs" download>Download streaming logs</a>
+        <span>Last 30 days on the display PC · UTC timestamps</span>
+        {st?.logProblem && <span role="alert" className="text-amber-400">{st.logProblem}</span>}
+      </div>
       <StreamScheduleCard s={s} save={save} />
       <h3 className="mb-3 mt-8 text-sm font-semibold uppercase tracking-wide text-theme-text-dim">Setup</h3>
       <YoutubeCard s={s} save={save} st={st} />

@@ -3,6 +3,7 @@ import express, { Request, Response } from 'express';
 import cookieParser from 'cookie-parser';
 import path from 'node:path';
 import fs from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import multer from 'multer';
 import {
   cacheRead,
@@ -67,6 +68,7 @@ import {
 import { checkYoutubeAccess, testYoutubeConnection, youtubeAuthUrl, youtubeDisconnect, YoutubeError, youtubeFinishAuth } from './youtube';
 import { facebookChoosePage, facebookConnectWithToken, facebookDisconnect, FacebookError, testFacebookConnection } from './facebook';
 import { startWebsiteStream, websiteSettingsChanged, websiteStreamStatus } from './website-stream';
+import { startStreamLog, streamEvent, streamFailure, streamLogDownload } from './stream-log';
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -253,6 +255,7 @@ app.post(
     const levelHeader = req.header('x-stream-level');
     const level = levelHeader ? Number(levelHeader) : NaN;
     const sourceFps = Number(req.header('x-stream-fps'));
+    const queueMs = Number(req.header('x-stream-queue-ms'));
     const r = await streamer.acceptChunk(
       {
         client,
@@ -260,6 +263,7 @@ app.post(
         seq,
         hasAudio: req.header('x-stream-audio') !== '0',
         sourceFps: Number.isInteger(sourceFps) && sourceFps >= 0 && sourceFps <= 240 ? sourceFps : undefined,
+        queueMs: Number.isFinite(queueMs) && queueMs >= 0 ? Math.min(queueMs, 60_000) : undefined,
         level: Number.isFinite(level) ? Math.max(-120, Math.min(0, level)) : undefined,
       },
       body,
@@ -804,17 +808,31 @@ app.get('/api/admin/stream', requireAdmin, (_req, res) => {
   res.json(streamOverview());
 });
 
+app.get('/api/admin/stream/logs', requireAdmin, async (_req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  res.attachment(`ManarahScreen-stream-${new Date().toISOString().slice(0, 10)}.log`);
+  try {
+    await pipeline(streamLogDownload(), res);
+  } catch {
+    // pipeline closes the response if the browser disconnects or a read fails.
+    if (!res.destroyed) res.destroy();
+  }
+});
+
 app.post('/api/admin/stream/check/:platform', requireAdmin, async (req, res) => {
   const { platform } = req.params;
   if (platform !== 'youtube' && platform !== 'facebook') {
     res.status(400).json({ error: 'Unknown streaming platform.' });
     return;
   }
+  const started = Date.now();
   try {
     const message = await (platform === 'youtube' ? testYoutubeConnection() : testFacebookConnection());
+    streamEvent('account.check', { platform, durationMs: Date.now() - started, ok: true });
     res.json({ message, checkedAt: Date.now() });
   } catch (error) {
     const known = error instanceof YoutubeError || error instanceof FacebookError;
+    streamEvent('account.check', { platform, durationMs: Date.now() - started, ok: false, reason: streamFailure(error) });
     res.status(known ? 400 : 500).json({ error: known ? error.message : 'Could not check the connection. Try again.' });
   }
 });
@@ -1092,6 +1110,7 @@ function escapeHtml(text: string): string {
 }
 
 app.listen(PORT, () => {
+  startStreamLog(DATA_DIR);
   console.log(`[manarah-screen] listening on http://localhost:${PORT}`);
   scheduleDailySync();
   startLiveSwitch();

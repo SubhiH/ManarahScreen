@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { cacheRead, cacheWrite, getSettings } from './db';
+import { streamCode, streamEvent, streamFailure } from './stream-log';
 
 /**
  * The YouTube account connection (YouTube Data API v3), used instead of a
@@ -187,10 +188,12 @@ export async function youtubeFinishAuth(returned: { code?: string; state?: strin
   };
   checkFailure = undefined;
   cacheWrite(AUTH_KEY, auth);
+  streamEvent('youtube.connected', { grantLifetimeSeconds: Number(tokens.refresh_token_expires_in) || undefined });
   return { channelTitle: auth.channelTitle };
 }
 
 export function youtubeDisconnect() {
+  streamEvent('youtube.disconnected');
   const auth = cacheRead<Auth | null>(AUTH_KEY)?.value;
   cacheWrite(AUTH_KEY, null);
   cacheWrite(LIVE_STREAM_KEY, null);
@@ -282,6 +285,7 @@ export type YoutubeHealth = {
   signal?: string;
   /** YouTube's most serious complaint about the video (bitrate, resolution…), if any. */
   issue?: string;
+  issueKind?: string;
 };
 
 /**
@@ -290,7 +294,7 @@ export type YoutubeHealth = {
  */
 export async function youtubeHealth(broadcastId: string): Promise<YoutubeHealth> {
   const streamId = cacheRead<{ id: string } | null>(LIVE_STREAM_KEY)?.value?.id;
-  type Issue = { severity?: string; reason?: string; description?: string };
+  type Issue = { severity?: string; type?: string; reason?: string; description?: string };
   type StreamItem = { status?: { healthStatus?: { status?: string; configurationIssues?: Issue[] } } };
   const [broadcast, stream] = await Promise.all([
     broadcastLifeCycle(broadcastId),
@@ -301,7 +305,7 @@ export async function youtubeHealth(broadcastId: string): Promise<YoutubeHealth>
   const health = stream?.items?.[0]?.status?.healthStatus;
   const issues = health?.configurationIssues ?? [];
   const worst = issues.find((i) => i.severity === 'error') ?? issues.find((i) => i.severity === 'warning');
-  return { broadcast, signal: health?.status, issue: worst ? (worst.description ?? worst.reason) : undefined };
+  return { broadcast, signal: health?.status, issueKind: worst?.type, issue: worst ? (worst.description ?? worst.reason) : undefined };
 }
 
 /** YouTube allows up to 100 characters and no angle brackets. */
@@ -423,7 +427,8 @@ class TokenRevoked extends Error {}
 
 async function tokenRequest(
   form: Record<string, string>,
-): Promise<{ access_token: string; expires_in: number; refresh_token?: string }> {
+): Promise<{ access_token: string; expires_in: number; refresh_token?: string; refresh_token_expires_in?: number }> {
+  const started = Date.now();
   let res: Response;
   try {
     res = await fetch(TOKEN_URL, {
@@ -431,10 +436,18 @@ async function tokenRequest(
       body: new URLSearchParams(form),
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
-  } catch {
+  } catch (e) {
+    streamEvent('youtube.oauth', { grant: form.grant_type, ms: Date.now() - started, error: streamFailure(e) });
     throw new YoutubeError('Could not reach Google. Check the internet connection.');
   }
   const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  streamEvent('youtube.oauth', {
+    grant: form.grant_type,
+    ms: Date.now() - started,
+    http: res.status,
+    error: res.ok ? undefined : streamCode(body.error),
+    subtype: streamCode(body.error_subtype),
+  });
   if (!res.ok) {
     if (body.error === 'invalid_grant') {
       if (form.grant_type === 'refresh_token') throw new TokenRevoked();
@@ -457,6 +470,7 @@ async function call<T = unknown>(
 ): Promise<T> {
   const bearer = token ?? (await accessToken());
   const connection = access?.refreshToken;
+  const started = Date.now();
   let res: Response;
   try {
     res = await fetch(`${API}/${path}?${new URLSearchParams(query)}`, {
@@ -468,9 +482,12 @@ async function call<T = unknown>(
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
-  } catch {
+  } catch (e) {
+    streamEvent('youtube.api', { method, path, ms: Date.now() - started, error: streamFailure(e) });
     throw new YoutubeError('Could not reach YouTube. Check the internet connection.');
   }
+  const request = { method, path, ms: Date.now() - started, http: res.status };
+  if (res.ok || res.status === 401) streamEvent('youtube.api', request);
   if (res.status === 401 && !token && connection && readAuth()?.refreshToken === connection) {
     // A cached access token can be rejected before its stated expiry. Retry
     // exactly once, without invalidating a concurrent successful refresh.
@@ -479,7 +496,10 @@ async function call<T = unknown>(
   }
   if (res.status === 204) return undefined as T;
   const json = (await res.json().catch(() => ({}))) as { error?: GoogleError };
-  if (!res.ok) throw new YoutubeError(explain(json.error, res.status));
+  if (!res.ok) {
+    if (res.status !== 401) streamEvent('youtube.api', { ...request, reason: streamCode(json.error?.errors?.[0]?.reason) });
+    throw new YoutubeError(explain(json.error, res.status));
+  }
   return json as T;
 }
 

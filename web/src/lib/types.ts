@@ -148,6 +148,7 @@ export type StreamDestinationStatus = {
 /** Keep in sync with StreamOverview in server/stream-control.ts. */
 export type StreamStatus = {
   on: boolean;
+  logProblem?: string;
   receiving: boolean;
   lastChunkAgo: number | null;
   sourceError?: string;

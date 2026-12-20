@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { cacheRead, cacheWrite, getSettings } from './db';
+import { streamEvent, streamFailure } from './stream-log';
 
 /**
  * The Facebook Page connection (Graph API), used instead of a stream key so
@@ -218,9 +219,11 @@ export function facebookChoosePage(pageId: string): { pageName: string } {
 
 function saveAuth(appId: string, page: { id: string; name: string; token: string }) {
   cacheWrite<Auth>(AUTH_KEY, { appId, pageId: page.id, pageName: page.name, pageToken: page.token, connectedAt: Date.now() });
+  streamEvent('facebook.connected');
 }
 
 export function facebookDisconnect() {
+  streamEvent('facebook.disconnected');
   cacheWrite(AUTH_KEY, null);
   cacheWrite(LIVE_KEY, null);
   choices = null;
@@ -401,6 +404,11 @@ async function graph<T = unknown>(
   if (params.access_token && !params.access_token.includes('|') && secret && !params.client_secret) {
     query.set('appsecret_proof', crypto.createHmac('sha256', secret).update(params.access_token).digest('hex'));
   }
+  const started = Date.now();
+  // Graph paths often contain Page or video IDs. Record only the operation.
+  const operation = path.split('/').pop();
+  const action = ['me', 'accounts', 'debug_token', 'access_token', 'live_videos', 'published_posts'].includes(operation ?? '')
+    ? operation : 'object';
   let res: Response;
   try {
     res =
@@ -411,10 +419,15 @@ async function graph<T = unknown>(
             body: query,
             signal: AbortSignal.timeout(API_TIMEOUT_MS),
           });
-  } catch {
+  } catch (e) {
+    streamEvent('facebook.api', { method, action, ms: Date.now() - started, error: streamFailure(e) });
     throw new FacebookError('Could not reach Facebook. Check the internet connection.');
   }
   const json = (await res.json().catch(() => ({}))) as { error?: GraphError } & Record<string, unknown>;
+  streamEvent('facebook.api', {
+    method, action, ms: Date.now() - started, http: res.status,
+    code: Number(json.error?.code) || undefined, subcode: Number(json.error?.error_subcode) || undefined,
+  });
   if (!res.ok || json.error) {
     const err = json.error;
     // The Page token stopped working (password change, access removed, app removed): say so until reconnected.

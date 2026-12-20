@@ -10,6 +10,7 @@ import {
   type FacebookHealth,
 } from './facebook';
 import { type DestinationId, Streamer, StreamStatus } from './stream';
+import { streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
 import {
   youtubeEndBroadcast,
@@ -72,6 +73,7 @@ let facebookReport: FacebookReport | null = null;
 let facebookBusy = false;
 
 export type StreamOverview = StreamStatus & {
+  logProblem?: string;
   title: string;
   subtitle: string;
   /** Display tabs: whether the one on the display PC is open, and any other one seen. */
@@ -94,14 +96,25 @@ export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
   const youtubeApi = s.streamYoutubeEnabled && yt.connected;
   const youtubeKey = s.streamYoutubeEnabled && !!s.streamYoutubeKey.trim();
   if (!facebookApi && !facebookKey && !youtubeApi && !youtubeKey) {
+    streamEvent('stream.rejected', { from, youtubeAuthProblem: !!yt.problem, facebookAuthProblem: !!fb.problem });
     if (s.streamYoutubeEnabled && yt.problem) throw new Error(yt.problem);
     if (s.streamFacebookEnabled && fb.problem) throw new Error(fb.problem);
     throw new Error('Turn on YouTube or Facebook below and connect it (or add its stream key) first.');
   }
   endBroadcast();
+  if (streamer.isOn()) {
+    streamer.stop();
+    streamEvent('stream.stop', { from: 'restart' });
+  }
   const gen = ++generation;
   youtubeNote = undefined;
   facebookNote = undefined;
+  streamEvent('stream.start', {
+    from,
+    quality: s.streamQuality,
+    youtube: youtubeApi ? 'account' : youtubeKey ? 'key' : s.streamYoutubeEnabled ? 'unavailable' : 'off',
+    facebook: facebookApi ? 'page' : facebookKey ? 'key' : s.streamFacebookEnabled ? 'unavailable' : 'off',
+  });
   streamer.start(s.streamQuality);
   saveSettings({ streamOn: true });
   console.log(`[stream] go live (${from}): "${s.streamTitle}"`);
@@ -145,10 +158,12 @@ async function prepareYoutube(gen: number, s: SettingsShape, resume: boolean) {
       return;
     }
     broadcastId = b.broadcastId;
+    streamEvent('youtube.prepared', { privacy: s.streamYoutubePrivacy, resume });
     streamer.setDestination({ id: 'youtube', label: 'YouTube', url: b.url, key: b.key }, b.watchUrl);
   } catch (e) {
     if (gen !== generation) return;
     const why = e instanceof Error ? e.message : String(e);
+    streamEvent('youtube.prepare_failed', { reason: streamFailure(e), fallbackKey: !!s.streamYoutubeKey.trim() });
     if (s.streamYoutubeKey.trim()) {
       youtubeNote = `Couldn't create the broadcast (${why}) — streaming with the saved stream key instead.`;
       streamer.setDestination({ id: 'youtube', label: 'YouTube', url: s.streamYoutubeUrl, key: s.streamYoutubeKey });
@@ -170,10 +185,12 @@ async function prepareFacebook(gen: number, s: SettingsShape, resume: boolean) {
       return;
     }
     facebookLiveId = v.liveId;
+    streamEvent('facebook.prepared', { resume });
     streamer.setDestination({ id: 'facebook', label: 'Facebook', url: v.url, key: v.key }, v.watchUrl);
   } catch (e) {
     if (gen !== generation) return;
     const why = e instanceof Error ? e.message : String(e);
+    streamEvent('facebook.prepare_failed', { reason: streamFailure(e), fallbackKey: !!s.streamFacebookKey.trim() });
     if (s.streamFacebookKey.trim()) {
       facebookNote = `Couldn't create the live video (${why}) — streaming with the saved stream key instead, so press Go live in Live Producer.`;
       streamer.setDestination({ id: 'facebook', label: 'Facebook', url: s.streamFacebookUrl, key: s.streamFacebookKey });
@@ -194,6 +211,7 @@ export function stopStream(from: 'admin' | 'schedule' | 'website') {
   streamer.stop();
   saveSettings({ streamOn: false });
   endBroadcast();
+  if (wasOn) streamEvent('stream.stop', { from });
   if (wasOn) console.log(`[stream] stopped (${from})`);
 }
 
@@ -260,6 +278,12 @@ async function checkYoutubeHealth() {
       report = { error: e instanceof Error ? e.message : String(e), checkedAt: Date.now() };
     }
     if (gen !== generation || broadcastId !== id || sendingSince('youtube') !== sending) return;
+    streamEvent('youtube.health', {
+      broadcast: streamCode(report.broadcast),
+      signal: streamCode(report.signal),
+      issue: streamCode(report.issueKind),
+      error: report.error && streamFailure(report.error),
+    });
     const starting = ['created', 'ready', 'testStarting', 'testing', 'liveStarting'].includes(report.broadcast ?? '');
     report.startingSince = starting ? (health?.startingSince ?? report.checkedAt) : undefined;
     if (report.broadcast !== health?.broadcast && report.broadcast) {
@@ -291,6 +315,12 @@ async function checkFacebookHealth() {
       report = { error: e instanceof Error ? e.message : String(e), checkedAt: Date.now() };
     }
     if (gen !== generation || facebookLiveId !== id || sendingSince('facebook') !== sending) return;
+    streamEvent('facebook.health', {
+      status: streamCode(report.status),
+      post: report.post,
+      postError: report.postError && streamFailure(report.postError),
+      error: report.error && streamFailure(report.error),
+    });
     report.startingSince =
       report.status === 'UNPUBLISHED' ? (facebookReport?.startingSince ?? report.checkedAt) : undefined;
     if (
@@ -336,6 +366,7 @@ export function streamOverview(): StreamOverview {
   const facebookSince = sendingSince('facebook', status);
   return {
     ...status,
+    logProblem: streamLogProblem(),
     title: s.streamTitle,
     subtitle: s.streamSubtitle,
     displayOpen: now - localDisplaySeen < DISPLAY_SEEN_MS,

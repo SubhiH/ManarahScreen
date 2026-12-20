@@ -127,6 +127,18 @@ Under the Go live button:
   - **Facebook:** with the Page connected, Admin checks Facebook every 20 seconds and shows whether a matching post appears among the Page’s 25 most recent published posts. A missing match or failed lookup leaves publication unconfirmed. With a stream key, follow the link to Live Producer and press **Go live**.
   - **YouTube:** with the account connected, Admin asks YouTube itself every 20 seconds whether the broadcast is on air and how good the signal is, and shows any problem YouTube reports. That includes a broadcast ended in YouTube Studio, or one that hasn't started after 90 seconds.
 
+### Streaming logs
+
+Open the display PC's **Admin → Live Stream → Download streaming logs** from any computer that can reach it. The download includes the last 30 UTC calendar days. If you report an issue, include the approximate local time, time zone, and which platform was affected.
+
+Each line is a JSON record with a UTC timestamp. Use the session ID to follow one stream across events. Look for connection checks, account renewal failures, YouTube signal reports, Facebook Page post checks, quality changes, and reconnects. While streaming, a sample about every 10 seconds records the following measurements when available.
+
+- **Source** includes the camera frame rate, incoming video and audio bitrate, longest gap between chunks, and peak wait in the display browser.
+- **Encoder** includes FFmpeg speed, frame rate, output bitrate, and peak wait for the encoder. CPU use and free memory cover the whole server PC.
+- **Destinations** shows each output separately. `muxKbps` comes from FFmpeg's output counter. `behindSeconds` estimates the video waiting to be sent. Platform API timings measure requests to YouTube and Facebook. Measuring actual viewer delay or buffering requires checking playback on another device.
+
+The server writes asynchronously to `stream-logs` beside its database. It limits logs to 16 MiB per UTC day and removes older files automatically. If the disk falls behind, the server can skip records to keep streaming. Admin warns about write errors and the daily limit. The log omits video, audio, titles, credentials, and stream URLs.
+
 ### Notes
 
 - Each stream starts at the selected quality. Allow about 3.5 Mbit/s per platform at 720p or 5 at 1080p. A stalled destination reconnects independently. If video continues to queue, quality can drop for the rest of that stream, causing a short pause.

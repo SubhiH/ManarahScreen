@@ -1,5 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import { streamEvent, streamFailure } from './stream-log';
 
 /**
  * Streams the display's camera and mic to YouTube and a Facebook Page, from
@@ -120,6 +122,7 @@ const UPLOAD_HEADROOM = 0.6;
 /** Give a blocked connection one fresh attempt before reducing the shared encode. */
 const STALL_MS = 15_000;
 const RECOVERY_WINDOW_MS = 90_000;
+const SAMPLE_MS = 10_000;
 const FPS = 30;
 /** No video from the display for this long ends the encoder (the platforms see the stream drop). */
 const SOURCE_TIMEOUT_MS = 15_000;
@@ -174,6 +177,10 @@ type Pusher = {
   lastProgressAt: number;
   outputTime: number;
   lastRecoveryAt?: number;
+  peakQueuedBytes: number;
+  muxedBytes?: number;
+  sampledBytes: number;
+  sampledAt: number;
   /**
    * Video waiting for this pusher, handed over one piece at a time. (Node would
    * otherwise batch everything waiting into one big write and only count it gone
@@ -207,7 +214,24 @@ type Run = {
   /** Bytes the encoder has put out, sampled to know its real rate. */
   outBytes: number;
   samples: { at: number; bytes: number }[];
+  inputBytes: number;
+  sampledOutBytes: number;
+  maxGapMs: number;
+  maxQueueMs?: number;
+  maxDrainMs: number;
+  droppedFrames?: number;
+  duplicateFrames?: number;
 };
+
+function cpuTotals() {
+  let idle = 0;
+  let total = 0;
+  for (const { times } of os.cpus()) {
+    idle += times.idle;
+    total += times.user + times.sys + times.nice + times.irq + times.idle;
+  }
+  return { idle, total };
+}
 
 export class Streamer {
   private on = false;
@@ -220,6 +244,8 @@ export class Streamer {
   private run: Run | null = null;
   private pushers = new Map<DestinationId, Pusher>();
   private lastChunkAt = 0;
+  private sampledAt = 0;
+  private cpu = { idle: 0, total: 0 };
   /** Why the last encoder stopped, kept after it's gone so Admin can say what's wrong. */
   private lastEncoderError: string | undefined;
   private ffmpegCheck: { ok: boolean; version?: string; error?: string; at: number } | null = null;
@@ -284,15 +310,19 @@ export class Streamer {
     this.sourceError = undefined;
     this.lastEncoderError = undefined;
     this.lastChunkAt = 0;
+    this.sampledAt = Date.now();
+    this.cpu = cpuTotals();
     this.watchdog = setInterval(() => {
       this.checkSource();
       this.checkUpload();
+      if (Date.now() - this.sampledAt >= SAMPLE_MS) this.sample();
     }, 2_000);
     this.log(`on at ${quality}`);
   }
 
   stop() {
     if (!this.on) return;
+    this.sample();
     this.stopAll();
     this.log('off');
   }
@@ -314,6 +344,7 @@ export class Streamer {
       watchUrl,
     };
     this.log(`${dest.label}: ready`);
+    streamEvent('destination.ready', { platform: dest.id });
   }
 
   /** A platform that has no address yet (preparing) or won't get one this time (error). */
@@ -325,6 +356,7 @@ export class Streamer {
     p.retryTimer = null;
     p.dest = null;
     p.status = { id, label, state, message };
+    streamEvent('destination.' + state, { platform: id, reason: state === 'error' ? streamFailure(message) : undefined });
     if (state === 'error') this.log(`${label}: ${message}`);
   }
 
@@ -344,6 +376,9 @@ export class Streamer {
 
   /** The display reports a problem with its camera or mic (undefined: all good). */
   reportSourceError(message: string | undefined) {
+    if (this.on && message !== this.sourceError) {
+      streamEvent('source.status', { reason: message ? streamFailure(message) : 'recovered' });
+    }
     this.sourceError = message?.slice(0, 300) || undefined;
   }
 
@@ -353,7 +388,10 @@ export class Streamer {
    * when the piece doesn't fit — the display then starts a new recording.
    */
   async acceptChunk(
-    piece: { client: string; session: string; seq: number; hasAudio: boolean; level?: number; sourceFps?: number },
+    piece: {
+      client: string; session: string; seq: number; hasAudio: boolean;
+      level?: number; sourceFps?: number; queueMs?: number;
+    },
     data: Buffer,
   ): Promise<{ ok: boolean; busy?: boolean; newRecording?: boolean; reason?: string }> {
     const { session, seq } = piece;
@@ -368,12 +406,17 @@ export class Streamer {
     if (seq === 0) {
       this.startEncoder(session, !piece.hasAudio);
     } else if (!this.run || this.run.session !== session || seq !== this.run.nextSeq) {
+      streamEvent('source.sequence_error', { expected: this.run?.nextSeq, received: seq });
       return { ok: false, reason: 'out of sequence — start a new recording' };
     }
     const run = this.run!;
     run.nextSeq = seq + 1;
     run.sourceFps = piece.sourceFps;
-    this.lastChunkAt = Date.now();
+    const now = Date.now();
+    if (seq > 0) run.maxGapMs = Math.max(run.maxGapMs, now - this.lastChunkAt);
+    if (piece.queueMs !== undefined) run.maxQueueMs = Math.max(run.maxQueueMs ?? 0, piece.queueMs);
+    run.inputBytes += data.length;
+    this.lastChunkAt = now;
     if (piece.level !== undefined && !run.silentAudio) {
       run.soundLevel = piece.level;
       if (piece.level > SOUND_DB) run.lastSoundAt = this.lastChunkAt;
@@ -393,6 +436,7 @@ export class Streamer {
         stdin.on('drain', done);
         stdin.on('close', done);
       });
+      run.maxDrainMs = Math.max(run.maxDrainMs, Date.now() - now);
     }
     return { ok: true };
   }
@@ -446,6 +490,56 @@ export class Streamer {
 
   /* ---------- internals ---------- */
 
+  /** Summarize existing counters only. Never keep video or write files on the chunk path. */
+  private sample() {
+    const now = Date.now();
+    const ms = now - this.sampledAt;
+    if (ms <= 0) return;
+    const run = this.run;
+    const cpu = cpuTotals();
+    const total = cpu.total - this.cpu.total;
+    const status = this.status();
+    const destinations = [...this.pushers.values()].map((p) => {
+      const span = now - p.sampledAt;
+      const output = p.proc && p.muxedBytes !== undefined && span > 0
+        ? Math.round(8 * (p.muxedBytes - p.sampledBytes) / span) : undefined;
+      p.sampledAt = now;
+      p.sampledBytes = p.muxedBytes ?? 0;
+      const peakQueuedBytes = p.peakQueuedBytes;
+      p.peakQueuedBytes = p.queuedBytes;
+      return {
+        platform: p.status.id, state: p.status.state,
+        muxKbps: output, pusherInputKbps: p.proc ? p.sendKbps : undefined,
+        queuedBytes: p.queuedBytes, peakQueuedBytes,
+        behindSeconds: p.proc && p.behind !== undefined ? Number(p.behind.toFixed(2)) : undefined,
+        progressAgeMs: p.proc ? now - p.lastProgressAt : undefined,
+        mediaMs: p.proc ? Math.round(p.outputTime / 1000) : undefined,
+      };
+    });
+    streamEvent('sample', {
+      ms,
+      hostCpuPct: total > 0 ? Math.round(100 * (1 - (cpu.idle - this.cpu.idle) / total)) : undefined,
+      freeMB: Math.round(os.freemem() / 1048576),
+      receiving: status.receiving,
+      lastChunkAgo: status.lastChunkAgo,
+      inputKbps: run ? Math.round(8 * run.inputBytes / ms) : 0,
+      maxGapMs: run?.maxGapMs, maxBrowserQueueMs: run?.maxQueueMs, maxEncoderWaitMs: run?.maxDrainMs,
+      cameraFps: run?.sourceFps, silentAudio: run?.silentAudio, quietSeconds: status.sound?.quietFor,
+      encoderFps: run?.fps, speed: run?.speed ? parseFloat(run.speed) : undefined,
+      droppedFrames: run?.droppedFrames, duplicateFrames: run?.duplicateFrames,
+      encodedKbps: run ? Math.round(8 * (run.outBytes - run.sampledOutBytes) / ms) : 0,
+      height: LEVELS[this.level].height, targetKbps: LEVELS[this.level].videoKbps,
+      destinations,
+    });
+    if (run) {
+      run.sampledOutBytes = run.outBytes;
+      run.inputBytes = run.maxGapMs = run.maxDrainMs = 0;
+      run.maxQueueMs = undefined;
+    }
+    this.sampledAt = now;
+    this.cpu = cpu;
+  }
+
   private pusherFor(id: DestinationId, label: string): Pusher {
     let p = this.pushers.get(id);
     if (!p) {
@@ -458,6 +552,9 @@ export class Streamer {
         retryTimer: null,
         lastProgressAt: 0,
         outputTime: 0,
+        peakQueuedBytes: 0,
+        sampledAt: 0,
+        sampledBytes: 0,
         queue: [],
         queuedBytes: 0,
         writing: false,
@@ -481,6 +578,8 @@ export class Streamer {
   private checkSource() {
     if (!this.run) return;
     if (Date.now() - this.lastChunkAt > SOURCE_TIMEOUT_MS) {
+      this.sample();
+      streamEvent('source.timeout', { gapMs: Date.now() - this.lastChunkAt });
       this.log('no video from the display for 15s — stopping the encoder until it comes back');
       this.stopEncoder();
       for (const p of this.pushers.values()) {
@@ -549,8 +648,10 @@ export class Streamer {
       }
       return;
     }
+    this.sample();
     this.level = next;
     const l = LEVELS[next];
+    streamEvent('quality.reduced', { height: l.height, targetKbps: l.videoKbps, pusherInputKbps: Math.round(total) });
     this.log(
       `video queued for ${live.length} platform(s) (about ${mbps(total)} in total) — lowering to ${l.height}p at ${l.videoKbps} kbps`,
     );
@@ -558,6 +659,7 @@ export class Streamer {
   }
 
   private startEncoder(session: string, silentAudio: boolean) {
+    if (this.run) this.sample();
     this.stopEncoder();
     this.newRecordingWanted = undefined;
     // A new recording starts its timestamps from zero, so the pushers
@@ -604,13 +706,20 @@ export class Streamer {
       'pipe:1',
     ];
     const encoder = spawn(this.ffmpeg, args, { windowsHide: true });
-    const run: Run = { session, nextSeq: 0, silentAudio, startedAt: Date.now(), encoder, outBytes: 0, samples: [] };
+    const run: Run = {
+      session, nextSeq: 0, silentAudio, startedAt: Date.now(), encoder, outBytes: 0, samples: [],
+      inputBytes: 0, sampledOutBytes: 0, maxGapMs: 0, maxDrainMs: 0,
+    };
     this.run = run;
+    this.sampledAt = run.startedAt;
+    this.cpu = cpuTotals();
+    streamEvent('encoder.start', { height: q.height, targetKbps: kbps, silentAudio });
     this.log(
       `encoder started (${q.height}p at ${kbps} kbps${silentAudio ? ', no mic: silent audio' : ''}, recording ${session.slice(0, 8)})`,
     );
 
     encoder.on('error', (err) => {
+      streamEvent('encoder.spawn_error', { reason: streamFailure(err) });
       run.encoderError = this.describeSpawnError(err);
       this.lastEncoderError = run.encoderError;
       this.ffmpegCheck = { ok: false, error: run.encoderError, at: Date.now() };
@@ -624,6 +733,7 @@ export class Streamer {
       // the platforms mixed into the next recording.
       if (this.run !== run) return;
       this.lastEncoderError = undefined;
+      if (!run.outBytes) streamEvent('encoder.first_output', { ms: Date.now() - run.startedAt });
       run.outBytes += buf.length;
       for (const p of this.pushers.values()) this.feedPusher(p, buf);
     });
@@ -633,15 +743,20 @@ export class Streamer {
         const [k, v] = line.split('=');
         if (k === 'fps') run.fps = Math.round(Number(v));
         else if (k === 'speed') run.speed = v?.trim();
+        else if (k === 'drop_frames') run.droppedFrames = Number(v);
+        else if (k === 'dup_frames') run.duplicateFrames = Number(v);
         return;
       }
       // Stopped on purpose (Stop, or a new recording): it complains that its input ended mid-way. Not a problem.
       if (this.run !== run) return;
+      if (!run.encoderError) streamEvent('encoder.error', { reason: streamFailure(line) });
       run.encoderError = this.mask(line).slice(0, 300);
       this.log(`encoder: ${run.encoderError}`);
     });
     encoder.on('close', (code) => {
       if (this.run === run) {
+        this.sample();
+        streamEvent('encoder.exit', { code, reason: streamFailure(run.encoderError) });
         // It stopped by itself (we clear this.run before stopping it on purpose).
         this.run = null;
         this.lastEncoderError = run.encoderError ?? `FFmpeg stopped unexpectedly (exit code ${code}).`;
@@ -672,6 +787,7 @@ export class Streamer {
     }
     p.queue.push(buf);
     p.queuedBytes += buf.length;
+    p.peakQueuedBytes = Math.max(p.peakQueuedBytes, p.queuedBytes);
     p.written += buf.length;
     this.pumpPusher(p, p.proc);
   }
@@ -720,6 +836,11 @@ export class Streamer {
     p.startedAt = Date.now();
     p.lastProgressAt = p.startedAt;
     p.outputTime = 0;
+    p.muxedBytes = undefined;
+    p.sampledBytes = 0;
+    p.sampledAt = p.startedAt;
+    p.peakQueuedBytes = 0;
+    streamEvent('destination.connecting', { platform: p.status.id });
     this.clearQueue(p);
     p.written = 0;
     p.samples = [];
@@ -737,12 +858,16 @@ export class Streamer {
     });
     readLines(proc.stderr, (line) => {
       if (p.proc !== proc) return;
-      if (line.startsWith('out_time_us=')) {
+      if (line.startsWith('total_size=')) {
+        const bytes = Number(line.slice('total_size='.length));
+        if (Number.isFinite(bytes) && bytes >= 0) p.muxedBytes = bytes;
+      } else if (line.startsWith('out_time_us=')) {
         const outputTime = Number(line.slice('out_time_us='.length));
         if (!Number.isFinite(outputTime) || outputTime <= p.outputTime) return;
         p.outputTime = outputTime;
         p.lastProgressAt = Date.now();
         if (p.status.state === 'connecting') {
+          streamEvent('destination.sending', { platform: p.status.id, ms: Date.now() - p.startedAt });
           p.status = { ...p.status, state: 'live', message: undefined, liveSince: Date.now() };
           this.log(`${label}: sending video`);
         }
@@ -753,6 +878,9 @@ export class Streamer {
     });
     proc.on('close', (code) => {
       if (p.proc !== proc) return; // replaced or stopped on purpose
+      streamEvent('destination.exit', {
+        platform: p.status.id, code, reason: streamFailure(lastError), queuedBytes: p.queuedBytes, retryMs: p.retryMs,
+      });
       p.proc = null;
       this.clearQueue(p);
       if (!this.on) return;
@@ -765,6 +893,9 @@ export class Streamer {
 
   private reconnect(p: Pusher) {
     p.lastRecoveryAt = Date.now();
+    streamEvent('destination.stall', {
+      platform: p.status.id, queuedBytes: p.queuedBytes, progressAgeMs: p.lastRecoveryAt - p.lastProgressAt, retryMs: p.retryMs,
+    });
     this.log(`${p.status.label}: stalled, reconnecting this destination`);
     p.status = { ...p.status, state: 'retrying', message: 'Video stalled. Reconnecting…', liveSince: undefined };
     this.stopPusher(p, true);
