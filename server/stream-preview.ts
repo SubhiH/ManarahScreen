@@ -1,4 +1,5 @@
 import { SOUND_DB } from './stream';
+import { streamEvent } from './stream-log';
 
 /**
  * A preview of the stream for Admin: what the camera shows with the title
@@ -6,14 +7,18 @@ import { SOUND_DB } from './stream';
  * while live.
  *
  * Only while someone looks at it: Admin asks every second, and the display
- * PC (which sees `previewWanted()` in its check-ins) sends a small picture
- * about once a second, plus the mic level when it isn't streaming.
+ * PC sends one shared set of small camera frames, plus the mic level when
+ * it isn't streaming. Viewers pull the newest frame at their own pace.
  */
 
 /** Keep sending pictures this long after Admin last asked. */
 const WANTED_MS = 8_000;
 
 let wantedUntil = 0;
+const waiting = new Set<() => void>();
+let sampleStart = 0;
+let frames = 0;
+let bytes = 0;
 /** `raw`: the plain camera, without the banner, logo and QR code (Admin draws them on, so changes show at once). */
 let image: { jpeg: Buffer; at: number; micProblem?: string; raw: boolean } | null = null;
 let problem: { message: string; at: number } | null = null;
@@ -42,6 +47,7 @@ export function wantPreview() {
   if (!previewWanted()) {
     // A fresh look: don't show a picture or level from minutes ago.
     image = null;
+    sampleStart = frames = bytes = 0;
     problem = null;
     sound = null;
   }
@@ -55,6 +61,16 @@ export function wantPreview() {
 export function acceptPreview(jpeg: Buffer, level?: number, micProblem?: string, raw = false) {
   const now = Date.now();
   image = { jpeg, at: now, micProblem: micProblem?.slice(0, 300), raw };
+  for (const ready of waiting) ready();
+  if (!sampleStart) sampleStart = now;
+  frames++;
+  bytes += jpeg.length;
+  const ms = now - sampleStart;
+  if (ms >= 10_000) {
+    streamEvent('preview.sample', { ms, fps: Math.round(frames * 1000 / ms), inputKbps: Math.round(bytes * 8 / ms) });
+    frames = bytes = 0;
+    sampleStart = now;
+  }
   problem = null;
   if (level !== undefined) {
     const loud = level > SOUND_DB;
@@ -72,8 +88,23 @@ export function previewProblem(message: string) {
   problem = { message: message.slice(0, 300), at: Date.now() };
 }
 
-export function previewImage(): Buffer | null {
-  return image?.jpeg ?? null;
+/** Wait for a newer picture without queuing old frames for slow viewers. */
+export function nextPreview(after: number, send: (frame: typeof image) => void) {
+  if (!after || (image && image.at !== after)) {
+    send(image);
+    return;
+  }
+  const cancel = () => {
+    clearTimeout(timer);
+    waiting.delete(ready);
+  };
+  const ready = () => {
+    cancel();
+    send(image?.at === after ? null : image);
+  };
+  const timer = setTimeout(ready, 1_500);
+  waiting.add(ready);
+  return cancel;
 }
 
 export function previewStatus(): {

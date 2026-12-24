@@ -53,7 +53,7 @@ How it works: the display page (open in Chrome **on the display PC**, at `http:/
 1. `npm install` on the display PC (downloads FFmpeg via `ffmpeg-static`). Run it again after an update that adds a package (the QR code needs `qrcode-generator`).
 2. **Facebook Page** (optional): connect the Page so each stream goes live on it by itself (below). Or use a stream key: facebook.com/live/producer → your Page → Streaming software → Advanced settings → turn on *Persistent stream key*, and paste the server URL and stream key into Admin → Live Stream → Facebook Page. With a key, someone has to press Go live in Live Producer every time.
 3. **YouTube** (optional): either paste the stream key from YouTube Studio (title and privacy then come from YouTube Studio), or connect the YouTube account so Admin chooses them (below).
-4. Under *On the picture*, upload the logo and pick the banner style (Classic, or Rounded like a name tag) and colour. The local preview refreshes once a second. Use the platform links to check playback.
+4. Under *On the picture*, upload the logo and pick the banner style (Classic, or Rounded like a name tag) and colour. The local preview targets 12 frames per second. Use the platform links to check playback.
 
 ### Connect YouTube (title and public / unlisted / private from Admin)
 
@@ -119,7 +119,7 @@ Under the Go live button:
 
 - **Before going live:** whether the display page is open on the display PC, the saved YouTube connection can supply an access token (and which channel and privacy are selected), and the Facebook Page is linked (or has a stream key). FFmpeg shows up only if it can't run.
 - **Check connections** tests both linked accounts, including any switched off for the next stream. It refreshes YouTube access, checks the channel and queries the live streams API. It also checks the Facebook Page identity and posting permissions. The test creates no broadcast or post. Verify stream keys, playback and audience visibility during a stream.
-- **Preview:** the display PC's camera, refreshed every second, with the banner, logo and QR code drawn on it by the same code the stream uses, and the mic's level. It shows whenever the Live Stream tab is open: before going live the display PC opens the camera just for it.
+- **Preview** shows the camera, banner, logo, QR code and mic level while the Live Stream tab is visible. The preview targets 12 fps and can drop to 2 fps to ease the load if the PC or an upload falls behind. Slow viewers skip to the newest picture. The preview rate counts pictures drawn in Admin, separate from the 30 fps broadcast target. Check actual viewer delay and smoothness using the platform links on another device.
 - **While live:**
   - **Video:** camera feed frame rate when available and FFmpeg’s encoding rate. A low camera rate can produce choppy motion even with 30 fps output.
   - **Upload:** how far video is queued for each destination and the current encoding quality.
@@ -136,6 +136,8 @@ Each line is a JSON record with a UTC timestamp. Use the session ID to follow on
 - **Source** includes the camera frame rate, incoming video and audio bitrate, longest gap between chunks, and peak wait in the display browser.
 - **Encoder** includes FFmpeg speed, frame rate, output bitrate, and peak wait for the encoder. CPU use and free memory cover the whole server PC.
 - **Destinations** shows each output separately. `muxKbps` comes from FFmpeg's output counter. `behindSeconds` estimates the video waiting to be sent. Platform API timings measure requests to YouTube and Facebook. Measuring actual viewer delay or buffering requires checking playback on another device.
+
+While the preview runs, `preview.sample` records its local frame rate and bitrate separately so you can check for any impact on the broadcast.
 
 The server writes asynchronously to `stream-logs` beside its database. It limits logs to 16 MiB per UTC day and removes older files automatically. If the disk falls behind, the server can skip records to keep streaming. Admin warns about write errors and the daily limit. The log omits video, audio, titles, credentials, and stream URLs.
 

@@ -246,6 +246,7 @@ export class Streamer {
   private lastChunkAt = 0;
   private sampledAt = 0;
   private cpu = { idle: 0, total: 0 };
+  private hostCpuPct?: number;
   /** Why the last encoder stopped, kept after it's gone so Admin can say what's wrong. */
   private lastEncoderError: string | undefined;
   private ffmpegCheck: { ok: boolean; version?: string; error?: string; at: number } | null = null;
@@ -303,6 +304,7 @@ export class Streamer {
   start(quality: StreamQuality) {
     this.stopAll();
     this.on = true;
+    this.hostCpuPct = undefined;
     this.topLevel = TOP_LEVEL[quality];
     this.level = this.topLevel;
     this.floorWarned = false;
@@ -441,6 +443,15 @@ export class Streamer {
     return { ok: true };
   }
 
+  /** Shed optional preview work before changing anything about the broadcast. */
+  previewShouldSlow(): boolean {
+    // FFmpeg's average speed includes probing the input during startup.
+    const run = this.run;
+    if (run && Date.now() - run.startedAt >= 12_000 && parseFloat(run.speed ?? '') < 0.95) return true;
+    if ((this.hostCpuPct ?? 0) >= 85 || this.newRecordingWanted) return true;
+    return [...this.pushers.values()].some((p) => (p.behind ?? 0) >= SATURATED_S || p.status.state === 'retrying');
+  }
+
   status(): StreamStatus {
     const now = Date.now();
     const ago = this.lastChunkAt ? (now - this.lastChunkAt) / 1000 : null;
@@ -516,9 +527,10 @@ export class Streamer {
         mediaMs: p.proc ? Math.round(p.outputTime / 1000) : undefined,
       };
     });
+    this.hostCpuPct = total > 0 ? Math.round(100 * (1 - (cpu.idle - this.cpu.idle) / total)) : undefined;
     streamEvent('sample', {
       ms,
-      hostCpuPct: total > 0 ? Math.round(100 * (1 - (cpu.idle - this.cpu.idle) / total)) : undefined,
+      hostCpuPct: this.hostCpuPct,
       freeMB: Math.round(os.freemem() / 1048576),
       receiving: status.receiving,
       lastChunkAgo: status.lastChunkAgo,

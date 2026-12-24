@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { loadOverlayLogo, renderOverlayBitmap, type OverlayLogo } from '@/lib/streamOverlay';
 import type { StreamOverlay } from '@/lib/types';
+import type { PreviewFrame } from '@/workers/streamPreview';
 import type { CompositorMessage } from '@/workers/streamCompositor';
 
 /** How often the display asks the server whether an admin pressed Go Live. */
@@ -14,8 +15,6 @@ const RETRY_AFTER_ERROR_MS = 10_000;
 const MAX_QUEUE = 30;
 /** Another tab on this PC is already sending: check again after this long. */
 const BUSY_WAIT_MS = 5_000;
-/** How often to send the Admin preview a picture while someone looks at it. */
-const SNAPSHOT_MS = 1_000;
 /** No new video (or no recorded data) for this long: the recording is stuck, start it again. */
 const STALL_MS = 8_000;
 
@@ -88,6 +87,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       }).catch(() => {});
 
     const stopRecording = () => {
+      stopPictures();
       generation++;
       running = false;
       session = '';
@@ -232,6 +232,24 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       }
     };
 
+    const openCamera = async (hd: boolean) => {
+      const deviceId = await findCamera(cameraLabel);
+      return navigator.mediaDevices.getUserMedia({
+        video: {
+          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+          width: { ideal: hd ? 1920 : 1280 },
+          height: { ideal: hd ? 1080 : 720 },
+          frameRate: { ideal: 30 },
+        },
+        audio: false,
+      });
+    };
+
+    const openMic = () => navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      video: false,
+    });
+
     const startRecording = async () => {
       const gen = ++generation;
       running = true;
@@ -245,36 +263,36 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
         if (!navigator.mediaDevices || typeof MediaRecorder === 'undefined') {
           throw new Error('This browser cannot record the camera. Use Chrome on the display PC.');
         }
-        const deviceId = await findCamera(cameraLabel);
-        const video = await navigator.mediaDevices.getUserMedia({
-          video: {
-            ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-            width: { ideal: fullHD ? 1920 : 1280 },
-            height: { ideal: fullHD ? 1080 : 720 },
-            frameRate: { ideal: 30 },
-          },
-          audio: false,
-        });
-        opened.push(...video.getTracks());
-        if (cleanupIfStale()) return;
+        // Hand off a healthy preview without closing and reopening the camera
+        // and mic on Go live. Reopen if the requested resolution has changed.
+        const warm = preview?.fullHD === fullHD && preview.tracks.every((t) => t.readyState === 'live' && !t.muted)
+          ? preview : null;
+        if (warm) {
+          preview = null;
+          warm.meter?.dispose();
+          opened.push(...warm.tracks);
+        } else {
+          stopPreview();
+          const video = await openCamera(fullHD);
+          opened.push(...video.getTracks());
+          if (cleanupIfStale()) return;
+        }
 
         let warning: string | undefined;
-        let audioTracks: MediaStreamTrack[] = [];
-        try {
-          // Raw input, like the smart switch: no echo cancelling or auto gain on the imam's mic.
-          const mic = await navigator.mediaDevices.getUserMedia({
-            audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-            video: false,
-          });
-          audioTracks = mic.getAudioTracks();
-          opened.push(...audioTracks);
-        } catch (err) {
-          warning = `Streaming without sound: ${describeError(err, 'microphone')}`;
+        const audioTracks = opened.filter((t) => t.kind === 'audio');
+        if (!audioTracks.length) {
+          try {
+            const mic = await openMic();
+            audioTracks.push(...mic.getAudioTracks());
+            opened.push(...mic.getTracks());
+          } catch (err) {
+            warning = `Streaming without sound: ${describeError(err, 'microphone')}`;
+          }
         }
         if (cleanupIfStale()) return;
 
         // The title banner and logo, burned into the video.
-        let videoTrack = video.getVideoTracks()[0];
+        let videoTrack = opened.find((t) => t.kind === 'video')!;
         if (!overlayBroken) {
           const failed = (message: string) => {
             if (gen !== generation) return;
@@ -310,12 +328,13 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
           ),
         );
 
-        await report(warning);
-        if (cleanupIfStale()) return;
+        void report(warning);
         const mimeType = beginRecorder(stream);
+        updatePictures();
         console.info(`[stream] recording (${mimeType ?? 'default format'})`);
       } catch (err) {
         if (cleanupIfStale()) return;
+        stopPictures();
         opened.forEach((t) => t.stop());
         compositor?.dispose();
         compositor = null;
@@ -330,8 +349,9 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
     /* ---------- preview: Admin is looking, the stream isn't on ---------- */
 
     type PreviewSession = {
+      fullHD: boolean;
       tracks: MediaStreamTrack[];
-      compositor: Compositor;
+      camera: MediaStreamTrack;
       meter: SoundMeter | null;
       micProblem?: string;
     };
@@ -340,6 +360,12 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
     let previewBlockedUntil = 0;
     /** The server says Admin is looking at the preview (from the last check-in). */
     let previewWanted = false;
+    let previewSlow = false;
+    let pictures: { camera: MediaStreamTrack; dispose: () => void } | null = null;
+    const stopPictures = () => {
+      pictures?.dispose();
+      pictures = null;
+    };
 
     const reportPreviewProblem = (message: string) =>
       fetch('/api/stream/preview', {
@@ -351,12 +377,12 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       const p = preview;
       preview = null;
       if (!p) return;
-      p.compositor.dispose();
+      stopPictures();
       p.meter?.dispose();
       p.tracks.forEach((t) => t.stop());
     };
 
-    /** Opens the camera and mic like the stream does, with the overlay, but records nothing. */
+    /** Admin draws the overlay. No recorder or full-size compositing before going live. */
     const startPreview = async () => {
       if (previewStarting || preview) return;
       previewStarting = true;
@@ -364,24 +390,17 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       const stale = () => disposed || !previewWanted || running;
       try {
         if (!navigator.mediaDevices) throw new Error('This browser cannot open the camera. Use Chrome on the display PC.');
-        const deviceId = await findCamera(cameraLabel);
-        const video = await navigator.mediaDevices.getUserMedia({
-          video: {
-            ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-            width: { ideal: fullHD ? 1920 : 1280 },
-            height: { ideal: fullHD ? 1080 : 720 },
-            frameRate: { ideal: 30 },
-          },
-          audio: false,
-        });
+        const hd = fullHD;
+        const video = await openCamera(hd);
         opened.push(...video.getTracks());
+        if (stale()) {
+          opened.forEach((t) => t.stop());
+          return;
+        }
         let mic: MediaStreamTrack | undefined;
         let micProblem: string | undefined;
         try {
-          const a = await navigator.mediaDevices.getUserMedia({
-            audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-            video: false,
-          });
+          const a = await openMic();
           mic = a.getAudioTracks()[0];
           opened.push(...a.getTracks());
         } catch (err) {
@@ -391,14 +410,8 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
           opened.forEach((t) => t.stop());
           return;
         }
-        const c = startCompositor(video.getVideoTracks()[0], (message) => {
-          stopPreview();
-          previewBlockedUntil = Date.now() + RETRY_AFTER_ERROR_MS;
-          void reportPreviewProblem(`The title and logo failed on this display: ${message}`);
-        });
-        if (!c) throw new Error("This Chrome can't show the preview (or add the title and logo). Update Chrome on the display PC.");
-        c.setOverlay(overlay);
-        preview = { tracks: opened, compositor: c, meter: mic ? startSoundMeter(mic) : null, micProblem };
+        preview = { fullHD: hd, tracks: opened, camera: video.getVideoTracks()[0], meter: mic ? startSoundMeter(mic) : null, micProblem };
+        updatePictures();
       } catch (err) {
         opened.forEach((t) => t.stop());
         previewBlockedUntil = Date.now() + RETRY_AFTER_ERROR_MS;
@@ -408,35 +421,24 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       }
     };
 
-    /** About once a second while Admin looks: a small picture of the camera (Admin draws the overlay on it). */
-    let snapping = false;
-    const sendSnapshot = async () => {
-      if (!previewWanted || snapping || disposed) return;
-      const live = !!recorder;
-      const source = live ? compositor : preview?.compositor;
-      if (!source) return;
-      snapping = true;
+    /** Read only the latest camera frame, never wait for a preview in the recording path. */
+    const updatePictures = () => {
+      const camera = previewWanted ? (recorder ? tracks.find((t) => t.kind === 'video') : preview?.camera) : undefined;
+      if (camera === pictures?.camera) return;
+      stopPictures();
+      if (!camera) return;
+      const failed = () => {
+        stopPictures();
+        void reportPreviewProblem('Camera preview unavailable. Check Chrome on the display PC.');
+      };
       try {
-        const blob = await source.snapshot(640);
-        if (!blob || disposed) return;
-        // While live, the mic level travels with the stream; in preview, with the picture.
-        const level = live ? undefined : preview?.meter?.take();
-        const micProblem = live ? undefined : preview?.micProblem;
-        await fetch('/api/stream/preview', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'image/jpeg',
-            // The plain camera: Admin draws the banner, logo and QR code on it.
-            'X-Preview-Raw': '1',
-            ...(level !== undefined ? { 'X-Stream-Level': level.toFixed(1) } : {}),
-            ...(micProblem ? { 'X-Preview-Mic': encodeURIComponent(micProblem) } : {}),
-          },
-          body: blob,
-        });
+        pictures = startPictures(camera, () => {
+          const live = !!recorder;
+          const busy = previewSlow || queue.length > 1 || (compositor?.fps() ?? 30) < 12;
+          return { live, busy, level: live ? undefined : preview?.meter?.take(), micProblem: preview?.micProblem };
+        }, failed);
       } catch {
-        /* try again next second */
-      } finally {
-        snapping = false;
+        failed();
       }
     };
 
@@ -449,20 +451,21 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
           isSource: boolean;
           quality?: '720p' | '1080p';
           preview?: boolean;
+          previewSlow?: boolean;
           overlay: StreamOverlay | null;
         };
+        if (disposed) return;
         fullHD = state.quality !== '720p';
         overlay = state.overlay;
         compositor?.setOverlay(overlay);
-        preview?.compositor.setOverlay(overlay);
+        previewSlow = !!state.previewSlow;
         previewWanted = !!state.preview;
-        // The preview opens its own camera only while not streaming; once live it shows the stream itself.
-        if (state.on || !previewWanted) stopPreview();
-        else if (!preview && Date.now() >= previewBlockedUntil) void startPreview();
         const want = state.on && state.isSource;
+        if (!want && running) stopRecording();
         if (want && !running && Date.now() >= blockedUntil) void startRecording();
-        else if (!want && running) stopRecording();
-        else if (want && recorder) {
+        else if (state.on || !previewWanted) stopPreview();
+        else if (!preview && Date.now() >= previewBlockedUntil) void startPreview();
+        if (want && recorder) {
           // A camera or recorder that stops without saying so.
           const now = Date.now();
           if (now - lastData > STALL_MS) restartSoon('the recording stopped producing data');
@@ -470,6 +473,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
             restartSoon('no new frames from the camera');
           }
         }
+        updatePictures();
       } catch {
         /* server restarting; try again next poll */
       }
@@ -477,11 +481,9 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
 
     void poll();
     const stopTicking = everyFewSeconds(poll, POLL_MS);
-    const stopSnapshots = everyFewSeconds(() => void sendSnapshot(), SNAPSHOT_MS);
     return () => {
       disposed = true;
       stopTicking();
-      stopSnapshots();
       stopRecording();
       stopPreview();
     };
@@ -497,14 +499,54 @@ type Compositor = {
   lastFrameAt: () => number;
   fps: () => number | undefined;
   setOverlay: (o: StreamOverlay | null) => void;
-  /** A small JPEG of the next camera frame (without the overlay); null if none came within 3s. */
-  snapshot: (width: number) => Promise<Blob | null>;
   dispose: () => void;
 };
 
 // Chrome's "breakout box" API: frames out of a camera track, frames into a new track.
-type TrackProcessor = new (init: { track: MediaStreamTrack }) => { readable: ReadableStream<VideoFrame> };
+type TrackProcessor = new (init: { track: MediaStreamTrack; maxBufferSize?: number }) => { readable: ReadableStream<VideoFrame> };
 type TrackGenerator = new (init: { kind: 'video' }) => MediaStreamTrack & { writable: WritableStream<VideoFrame> };
+
+/** A separate one-frame buffer on the same camera. Closing this reader must
+ * never stop the track used by the broadcast, so give it its own clone. */
+function startPictures(camera: MediaStreamTrack, info: () => Omit<PreviewFrame, 'frame'>, failed: () => void) {
+  const Processor = (window as unknown as { MediaStreamTrackProcessor: TrackProcessor }).MediaStreamTrackProcessor;
+  const track = camera.clone();
+  let worker: Worker;
+  let processor: InstanceType<TrackProcessor> | null;
+  try {
+    processor = new Processor({ track, maxBufferSize: 1 });
+    worker = new Worker(new URL('../workers/streamPreview.ts', import.meta.url), { type: 'module' });
+  } catch (err) {
+    track.stop();
+    throw err;
+  }
+  const reader = processor.readable.getReader();
+  worker.onerror = () => { if (processor) failed(); };
+  worker.onmessage = async () => {
+    try {
+      const { value, done } = await reader.read();
+      if (!processor) return value?.close();
+      if (done) return failed();
+      try {
+        worker.postMessage({ ...info(), frame: value }, [value]);
+      } catch (err) {
+        value.close();
+        throw err;
+      }
+    } catch {
+      if (processor) failed();
+    }
+  };
+  return {
+    camera,
+    dispose() {
+      processor = null;
+      worker.terminate();
+      void reader.cancel().catch(() => {});
+      track.stop();
+    },
+  };
+}
 
 /** Null when this browser can't do it; the stream then goes out without overlay. */
 function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => void): Compositor | null {
@@ -536,7 +578,6 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
   let fps: number | undefined;
   let sampledAt = performance.now();
   let lastFrameAt = Date.now();
-  let snapResolve: ((b: Blob | null) => void) | null = null;
 
   const redraw = async () => {
     const mine = ++drawing;
@@ -570,9 +611,6 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
       if (e.data.count !== frames) lastFrameAt = Date.now();
       debug.frames += e.data.count - frames;
       frames = e.data.count;
-    } else if (e.data.type === 'snapshot') {
-      snapResolve?.(e.data.blob);
-      snapResolve = null;
     } else if (e.data.type === 'size') {
       width = e.data.width;
       height = e.data.height;
@@ -587,19 +625,6 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
     track: generator,
     lastFrameAt: () => lastFrameAt,
     fps: () => fps,
-    snapshot(width) {
-      return new Promise<Blob | null>((resolve) => {
-        snapResolve?.(null);
-        snapResolve = resolve;
-        worker.postMessage({ type: 'snapshot', width });
-        setTimeout(() => {
-          if (snapResolve === resolve) {
-            snapResolve = null;
-            resolve(null);
-          }
-        }, 3_000);
-      });
-    },
     setOverlay(o) {
       const key = JSON.stringify(o);
       // Same overlay, and its logo (if any) is loaded: nothing to do.
@@ -610,8 +635,6 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
     },
     dispose() {
       disposed = true;
-      snapResolve?.(null);
-      snapResolve = null;
       worker.terminate();
       generator.stop();
       processor = null;

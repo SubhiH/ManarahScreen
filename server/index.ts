@@ -60,9 +60,10 @@ import { sanitizeStreamSchedule, STREAM_SUBTITLE_MAX, STREAM_TITLE_MAX } from '.
 import {
   acceptPreview,
   claimPreview,
-  previewImage,
+  nextPreview,
   previewProblem,
   previewStatus,
+  previewWanted,
   wantPreview,
 } from './stream-preview';
 import { checkYoutubeAccess, testYoutubeConnection, youtubeAuthUrl, youtubeDisconnect, YoutubeError, youtubeFinishAuth } from './youtube';
@@ -198,9 +199,10 @@ app.get('/api/stream/state', (req, res) => {
   // A preview tab or a second display tab on the PC waits while another one sends.
   const isSource = on && local && streamer.claimSource(client);
   // Admin is looking at the preview: this display (the one on the PC) sends pictures.
-  const preview = local && claimPreview(client);
+  const preview = local && (on ? isSource && previewWanted() : claimPreview(client));
+  const previewSlow = preview && on && streamer.previewShouldSlow();
   const settings = on || preview ? getSettings() : null;
-  res.json({ on, isSource, preview, quality: settings?.streamQuality, overlay: settings ? streamOverlay(settings) : null });
+  res.json({ on, isSource, preview, previewSlow, quality: settings?.streamQuality, overlay: settings ? streamOverlay(settings) : null });
 });
 
 app.post(
@@ -843,13 +845,14 @@ app.get('/api/admin/stream/preview', requireAdmin, (_req, res) => {
   res.json(previewStatus());
 });
 
-app.get('/api/admin/stream/preview.jpg', requireAdmin, (_req, res) => {
-  const jpeg = previewImage();
-  if (!jpeg) {
-    res.status(404).end();
-    return;
-  }
-  res.set('Cache-Control', 'no-store').type('image/jpeg').send(jpeg);
+app.get('/api/admin/stream/preview.jpg', requireAdmin, (req, res) => {
+  const after = Number(req.query.after);
+  res.set('Cache-Control', 'private, no-store');
+  const cancel = nextPreview(after, (frame) => {
+    if (!frame) return res.status(after ? 204 : 404).end();
+    res.set('X-Preview-At', String(frame.at)).type('image/jpeg').end(frame.jpeg);
+  });
+  if (cancel) res.once('close', cancel);
 });
 
 app.post('/api/admin/stream/start', requireAdmin, (_req, res) => {

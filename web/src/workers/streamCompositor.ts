@@ -11,19 +11,12 @@
 
 type InMessage =
   | { type: 'start'; readable: ReadableStream<VideoFrame>; writable: WritableStream<VideoFrame> }
-  | { type: 'overlay'; bitmap: ImageBitmap | null }
-  /**
-   * Send a small picture of the next camera frame, without the overlay: the
-   * Admin preview draws the overlay on it with the same code, so its changes
-   * show at once.
-   */
-  | { type: 'snapshot'; width: number };
+  | { type: 'overlay'; bitmap: ImageBitmap | null };
 
 export type CompositorMessage =
   | { type: 'size'; width: number; height: number }
   /** Frames handled so far; sent every second so the page can tell the video stalled. */
   | { type: 'frames'; count: number }
-  | { type: 'snapshot'; blob: Blob }
   | { type: 'error'; message: string };
 
 const scope = self as unknown as {
@@ -36,8 +29,6 @@ let canvas: OffscreenCanvas | null = null;
 let ctx: OffscreenCanvasRenderingContext2D | null = null;
 let size = '';
 let frames = 0;
-/** Width of the snapshot asked for; 0 = none wanted. */
-let snapshotWidth = 0;
 setInterval(() => scope.postMessage({ type: 'frames', count: frames }), 1_000);
 
 scope.onmessage = (e) => {
@@ -45,8 +36,6 @@ scope.onmessage = (e) => {
   if (m.type === 'overlay') {
     overlay?.close();
     overlay = m.bitmap;
-  } else if (m.type === 'snapshot') {
-    snapshotWidth = Math.max(160, Math.min(1280, Math.round(m.width)));
   } else if (m.type === 'start') {
     m.readable
       .pipeThrough(new TransformStream<VideoFrame, VideoFrame>({ transform: composite }))
@@ -65,7 +54,6 @@ function composite(frame: VideoFrame, out: TransformStreamDefaultController<Vide
     size = `${w}x${h}`;
     scope.postMessage({ type: 'size', width: w, height: h });
   }
-  if (snapshotWidth) snapshot(frame, w, h);
   if (!overlay) {
     out.enqueue(frame);
     return;
@@ -86,20 +74,4 @@ function composite(frame: VideoFrame, out: TransformStreamDefaultController<Vide
   });
   frame.close();
   out.enqueue(composed);
-}
-
-/** A small JPEG of the camera frame, scaled to `snapshotWidth`. */
-function snapshot(source: VideoFrame, w: number, h: number) {
-  const sw = snapshotWidth;
-  snapshotWidth = 0;
-  if (!w || !h) return;
-  const sh = Math.max(2, Math.round((sw * h) / w / 2) * 2);
-  const small = new OffscreenCanvas(sw, sh);
-  const c = small.getContext('2d', { alpha: false });
-  if (!c) return;
-  c.drawImage(source, 0, 0, sw, sh);
-  small
-    .convertToBlob({ type: 'image/jpeg', quality: 0.75 })
-    .then((blob) => scope.postMessage({ type: 'snapshot', blob }))
-    .catch(() => {});
 }

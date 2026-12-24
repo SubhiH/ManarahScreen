@@ -1726,15 +1726,23 @@ function StreamStudio({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const serverSubtitle = st?.subtitle ?? s.streamSubtitle;
   const on = st?.on ?? s.streamOn;
 
-  // Asking keeps the display PC sending a picture about once a second.
+  // Keep the camera active only while Admin is visible. Pictures arrive separately.
+  const [visible, setVisible] = useState(!document.hidden);
+  const [previewFps, setPreviewFps] = useState<number>();
+  useEffect(() => {
+    const changed = () => setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', changed);
+    return () => document.removeEventListener('visibilitychange', changed);
+  }, []);
   const previewQ = useQuery({
     queryKey: ['admin-stream-preview'],
     queryFn: () => api.adminStreamPreview(),
+    enabled: visible,
     refetchInterval: 1_000,
   });
   const p = previewQ.data;
   const live = !!st?.on;
-  const hasPicture = !!p?.at && (p.age ?? 0) <= 5;
+  const hasPicture = visible && !!p?.at && (p.age ?? 0) <= 5;
   const waitingText =
     p?.problem ??
     (p?.at && (p.age ?? 0) > 5
@@ -1767,13 +1775,15 @@ function StreamStudio({ s, st }: { s: SettingsState; st?: StreamStatus }) {
           <div className="flex flex-col gap-2">
             <StreamPreview
               overlay={overlay}
-              picture={hasPicture && p?.at ? { url: `/api/admin/stream/preview.jpg?at=${p.at}`, raw: !!p.raw } : null}
+              picture={hasPicture}
+              onFps={setPreviewFps}
+              raw={!hasPicture || !!p?.raw}
               onMove={(item, place) => draft.change({ [PLACE_KEY[item]]: place }, 400)}
             />
             <span className="text-xs text-theme-text-dim">
               {hasPicture ? (
                 <>
-                  <span className="font-semibold text-theme-text/80">Display preview · one image per second</span>
+                  <span className="font-semibold text-theme-text/80">Display preview{previewFps ? ` · ${previewFps} fps` : ''}</span>
                   {' · '}Drag the banner, logo or QR code to move them, or use the controls under “On the picture”.
                 </>
               ) : (
@@ -1840,43 +1850,84 @@ const clamp01 = (n: number) => Math.round(Math.max(0, Math.min(1, n)) * 1000) / 
 function StreamPreview({
   overlay,
   picture,
+  onFps,
+  raw,
   onMove,
 }: {
   overlay: StreamOverlay;
   /** The latest camera picture; `raw` = without the overlay (an older display page sends it with). */
-  picture: { url: string; raw: boolean } | null;
+  picture: boolean;
+  onFps: (value: number | undefined) => void;
+  raw: boolean;
   onMove: (item: OverlayItem, place: OverlayPlace) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const boxes = useRef<OverlayBoxes>({});
   const logoRef = useRef<{ url: string | null; logo: OverlayLogo }>({ url: null, logo: null });
   const drag = useRef<{ item: OverlayItem; x: number; y: number; place: OverlayPlace; box: OverlayBox } | null>(null);
-  const [img, setImg] = useState<HTMLImageElement | null>(null);
+  const cameraRef = useRef<HTMLCanvasElement | null>(null);
+  const [height, setHeight] = useState(720);
   const [hover, setHover] = useState<OverlayItem | null>(null);
   const [dragging, setDragging] = useState<OverlayItem | null>(null);
   const [, setDrawn] = useState(0);
 
-  // The newest camera picture; the previous one stays up until it has loaded, so nothing flickers.
+  // The camera is a separate layer. Decode one image at a time without re-rendering
+  // React or rebuilding the title, logo and QR code for each new frame.
   useEffect(() => {
-    if (!picture) {
-      setImg(null);
+    const canvas = cameraRef.current;
+    const ctx = canvas?.getContext('2d', { alpha: false });
+    if (!picture || !canvas || !ctx) {
+      setHeight(720);
+      onFps(undefined);
       return;
     }
-    let cancelled = false;
-    const next = new Image();
-    next.src = picture.url;
-    next
-      .decode()
-      .then(() => !cancelled && setImg(next))
-      .catch(() => {});
-    return () => {
-      cancelled = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let after = 0;
+    let drawn = 0;
+    const measure = window.setInterval(() => {
+      onFps(Math.round(drawn / 2));
+      drawn = 0;
+    }, 2_000);
+    const receive = async () => {
+      while (!signal.aborted) {
+        try {
+          const res = await fetch(`/api/admin/stream/preview.jpg?after=${after}`, {
+            signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(4_000)]) : signal,
+            cache: 'no-store',
+          });
+          if (res.status === 204) continue;
+          if (!res.ok) throw new Error('Preview unavailable');
+          after = Number(res.headers.get('X-Preview-At'));
+          const frame = await createImageBitmap(await res.blob());
+          try {
+            if (signal.aborted) return;
+            if (canvas.width !== frame.width || canvas.height !== frame.height) {
+              canvas.width = frame.width;
+              canvas.height = frame.height;
+              setHeight(Math.round(1280 * frame.height / frame.width));
+            }
+            ctx.drawImage(frame, 0, 0);
+            drawn++;
+          } finally {
+            frame.close();
+          }
+          if (after) continue;
+        } catch {
+          if (signal.aborted) return;
+        }
+        // Transient error or an older server with only single snapshots.
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+      }
     };
-  }, [picture?.url]); // eslint-disable-line react-hooks/exhaustive-deps
+    void receive();
+    return () => {
+      window.clearInterval(measure);
+      controller.abort();
+    };
+  }, [picture, onFps]);
 
-  const raw = picture?.raw ?? true;
   const width = 1280;
-  const height = img?.naturalWidth ? Math.round((width * img.naturalHeight) / img.naturalWidth) : 720;
   const overlayKey = JSON.stringify(overlay);
 
   useEffect(() => {
@@ -1893,24 +1944,24 @@ function StreamPreview({
       await loadOverlayFonts(overlay);
       if (cancelled) return;
       const { width: w, height: h } = canvas;
-      if (img && !raw) {
+      if (picture && !raw) {
         // An older display page sends the picture with the overlay already on it.
         ctx.clearRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
         boxes.current = {};
       } else {
         boxes.current = drawStreamOverlay(ctx, w, h, overlay, logoRef.current.logo);
-        ctx.globalCompositeOperation = 'destination-over';
-        if (img) ctx.drawImage(img, 0, 0, w, h);
-        else drawSampleBackground(ctx, w, h);
-        ctx.globalCompositeOperation = 'source-over';
+        if (!picture) {
+          ctx.globalCompositeOperation = 'destination-over';
+          drawSampleBackground(ctx, w, h);
+          ctx.globalCompositeOperation = 'source-over';
+        }
       }
       setDrawn((n) => n + 1);
     })();
     return () => {
       cancelled = true;
     };
-  }, [overlayKey, img, raw, width, height]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [overlayKey, picture, raw, width, height]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const point = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const c = e.currentTarget;
@@ -1938,6 +1989,7 @@ function StreamPreview({
       className="relative w-full overflow-hidden rounded-md border border-theme-border/10 bg-black"
       style={{ aspectRatio: `${width} / ${height}` }}
     >
+      {picture && <canvas ref={cameraRef} aria-hidden className="absolute inset-0 h-full w-full" />}
       <canvas
         ref={canvasRef}
         width={width}
