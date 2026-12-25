@@ -5,6 +5,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
 import { RelayClient, relayConfig } from '../server/relay';
+import { parseRelayPaste } from '../web/src/lib/relayPaste';
 import { planStreamStart, Streamer } from '../server/stream';
 
 const key = 'test-only'.repeat(5);
@@ -21,6 +22,33 @@ test('configuration requires a dedicated HTTPS origin and secret', (t) => {
   assert.equal(relayConfig()?.endpoint, 'wss://relay.example/api/relay/video');
   delete process.env.STREAM_RELAY_KEY;
   assert.equal(relayConfig(), undefined);
+});
+
+test('paste accepts the two lines copied from Muse, including Windows newlines and padding', () => {
+  const origin = 'https://mic-relay-example.azurewebsites.net';
+  const padded = key + '==';
+  const urlLine = 'STREAM_RELAY_URL=' + origin;
+  const keyLine = 'STREAM_RELAY_KEY=' + padded;
+  for (const text of ['\n' + urlLine + '\n' + keyLine + '\n', '\r\n' + keyLine + '\r\n' + urlLine + '\r\n']) {
+    const pair = parseRelayPaste(text);
+    assert.deepEqual(pair, { origin, key: padded });
+    assert.equal(relayConfig(pair)?.key, padded);
+  }
+  for (const text of [urlLine, keyLine, urlLine + '\n' + urlLine, urlLine + '\n' + keyLine + '\nPORT=4000']) {
+    assert.equal(parseRelayPaste(text), undefined);
+  }
+});
+
+test('a new pair never borrows credentials from the environment', (t) => {
+  const old = { ...process.env };
+  t.after(() => { process.env = old; });
+  process.env.STREAM_RELAY_URL = 'https://old.example';
+  process.env.STREAM_RELAY_KEY = key;
+  assert.equal(relayConfig({ origin: 'https://new.example', key: '' }), undefined);
+  assert.equal(relayConfig({ origin: '', key }), undefined);
+  assert.equal(relayConfig({ origin: 'https://new.example/../', key }), undefined);
+  assert.equal(relayConfig({ origin: 'https://new.example', key: 'short' }), undefined);
+  assert.equal(relayConfig({ origin: 'https://new.example', key })?.endpoint, 'wss://new.example/api/relay/video');
 });
 
 async function fixture(t: TestContext, version = 1) {

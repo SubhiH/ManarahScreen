@@ -3,12 +3,12 @@ import WebSocket from 'ws';
 import type { DestinationId, DestinationStatus } from './stream';
 import { streamEvent } from './stream-log';
 
-// See STREAMING_RELAY.md. Neither the endpoint nor its credential is a browser setting.
+// See STREAMING_RELAY.md. Always validate a complete pair from the same source.
 type Config = { endpoint: string; key: string };
-export function relayConfig(): Config | undefined {
-  const key = process.env.STREAM_RELAY_KEY?.trim();
-  const origin = process.env.STREAM_RELAY_URL?.trim();
-  if (!key || !origin || !/^[!-~]{32,512}$/.test(key)) return;
+export function relayConfig(settings?: { origin: string; key: string }): Config | undefined {
+  const key = (settings ? settings.key : process.env.STREAM_RELAY_KEY)?.trim();
+  const origin = (settings ? settings.origin : process.env.STREAM_RELAY_URL)?.trim();
+  if (!key || !origin || !/^[!-~]{32,512}$/.test(key) || !/^https:\/\/[^\s/@?#\\]+\/?$/i.test(origin)) return;
   try {
     const url = new URL(origin);
     if (url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) return;
@@ -19,11 +19,6 @@ export function relayConfig(): Config | undefined {
 }
 
 export class RelayError extends Error {}
-export function requireRelay() {
-  const config = relayConfig();
-  if (!config) throw new RelayError('Configure STREAM_RELAY_URL and STREAM_RELAY_KEY on the display PC, then restart ManarahScreen.');
-  return config;
-}
 
 const TIMEOUT = 10_000;
 const MAX_PENDING = 8 * 1024 * 1024;
@@ -31,8 +26,8 @@ const states = ['connecting', 'live', 'retrying', 'error'] as const;
 type Output = { state: typeof states[number]; liveSince?: number; sendKbps?: number; behind?: number };
 type Target = { id: DestinationId; url: string };
 
-export async function testRelayConnection() {
-  const probe = new RelayClient(requireRelay());
+export async function testRelayConnection(config: Config) {
+  const probe = new RelayClient(config);
   try {
     await probe.connect(true);
     return 'Relay accepted the connection. No video sent.';

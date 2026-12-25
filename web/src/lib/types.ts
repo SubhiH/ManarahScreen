@@ -151,6 +151,8 @@ export type StreamStatus = {
   logProblem?: string;
   draining: boolean;
   relayConfigured: boolean;
+  relayOrigin?: string;
+  relaySource?: 'admin' | 'environment';
   relay?: { connected: boolean; behind: number; pendingBytes: number };
   nextStart?: { copies: number; height: number; videoKbps: number; totalKbps: number; overBudget: boolean };
   receiving: boolean;

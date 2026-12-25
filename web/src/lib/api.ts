@@ -150,6 +150,11 @@ export const api = {
       liveModeSource: 'manual' | 'schedule' | 'smart';
     }>('/api/admin/smart-switch'),
   adminStream: () => j<StreamStatus>('/api/admin/stream'),
+  adminSaveRelay: (origin: string, key: string) =>
+    j<{ ok: true }>('/api/admin/stream/relay', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ origin, key }),
+    }),
+  adminRemoveRelay: () => j<{ ok: true }>('/api/admin/stream/relay', { method: 'DELETE' }),
   adminCheckStreamConnection: (platform: 'youtube' | 'facebook' | 'relay') =>
     j<{ message: string; checkedAt: number }>(`/api/admin/stream/check/${platform}`, { method: 'POST' }),
   /** Asking keeps the display PC sending preview pictures for a few seconds. */

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import { parseRelayPaste } from '@/lib/relayPaste';
 import { cn } from '@/lib/cn';
 import { DEFAULT_ADHKAR_TITLE, DEFAULT_POST_PRAYER_ADHKAR } from '@/lib/adhkar';
 import {
@@ -818,8 +819,48 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
       qc.invalidateQueries({ queryKey: ['admin-stream'] }),
     ]),
   });
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [problem, setProblem] = useState('');
+  const origin = useRef<HTMLInputElement>(null);
+  const key = useRef<HTMLInputElement>(null);
   const probe = useConnectionTest('relay');
-  const locked = !st || st.on || st.draining || update.isPending;
+  const locked = !st || st.on || st.draining || update.isPending || saving || probe.isPending;
+
+  function paste(e: React.ClipboardEvent<HTMLInputElement>) {
+    const text = e.clipboardData.getData('text');
+    if (!text.includes('STREAM_RELAY_') && !/[\r\n]/.test(text.trim())) return;
+    e.preventDefault();
+    const pair = parseRelayPaste(text);
+    if (!origin.current || !key.current) return;
+    origin.current.value = pair?.origin ?? '';
+    key.current.value = pair?.key ?? '';
+    setProblem(pair ? '' : 'Use Copy both lines on the website, then paste into either field.');
+  }
+
+  async function changeRelay(remove = false) {
+    if (locked) return;
+    if (remove && !window.confirm('Remove the relay settings saved here? Any existing .env settings will apply again.')) return;
+    setProblem('');
+    setNotice('');
+    probe.reset();
+    setSaving(true);
+    try {
+      if (remove) await api.adminRemoveRelay();
+      else await api.adminSaveRelay(origin.current!.value.trim(), key.current!.value.trim());
+      if (key.current) key.current.value = '';
+      await qc.invalidateQueries({ queryKey: ['admin-stream'] });
+      setEditing(false);
+      setNotice(remove ? 'Saved relay settings removed.' : s.streamMode === 'direct'
+        ? 'Relay checked and saved. Select Relay above to use it.'
+        : 'Relay checked and saved. No video was sent.');
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : 'Could not update the relay.');
+    } finally {
+      setSaving(false);
+    }
+  }
   return (
     <CollapsibleCard title="Upload route" summary={s.streamMode === 'relay' ? 'Relay · one upload' : 'Direct · one upload per platform'}>
       <Field label="Send video from this PC" hint="Applies to manual, website and scheduled streams. Stop streaming before changing routes.">
@@ -829,7 +870,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
               key={mode}
               type="button"
               aria-pressed={mode === s.streamMode}
-              disabled={locked || (mode === 'relay' && !st?.relayConfigured)}
+              disabled={locked || editing || (mode === 'relay' && !st?.relayConfigured)}
               onClick={() => update.mutate(mode)}
               className={mode === s.streamMode ? btnPrimary : btnSecondary}
             >
@@ -842,18 +883,50 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
         Direct sends one copy to each platform. Relay sends one copy to the MIC relay, which buffers about 8 seconds
         and forwards it to both platforms. If the relay fails, Direct stays off.
       </p>
-      {st && !st.relayConfigured && (
-        <p className="text-sm text-theme-text-dim">To enable Relay, set STREAM_RELAY_URL and STREAM_RELAY_KEY in the display PC’s .env file and restart ManarahScreen.</p>
-      )}
-      {st?.relayConfigured && (
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <button type="button" className={btnSecondary} disabled={locked || probe.isPending} onClick={() => probe.mutate()}>
-            {probe.isPending ? 'Checking…' : 'Check relay'}
-          </button>
+      {st && (editing || !st.relayConfigured ? (
+        <form className="flex flex-col gap-3" autoComplete="off" onSubmit={e => { e.preventDefault(); void changeRelay(); }}>
+          <p className="text-sm text-theme-text-dim">
+            On the MIC website, open <strong>Admin → Settings → Muse → Streaming relay</strong>.
+            Choose <strong>Show the relay settings</strong>, then <strong>Copy both lines</strong>.
+            Paste into either field below to fill both.
+          </p>
+          <div className="grid gap-3 md:grid-cols-2">
+            <Field label="Relay URL">
+              <input ref={origin} className={inputCls} type="url" placeholder="Paste both lines here"
+                defaultValue={st.relayOrigin} onPaste={paste} disabled={locked} required maxLength={512} spellCheck={false} />
+            </Field>
+            <Field label="Relay key">
+              <input ref={key} className={inputCls} type="password" autoComplete="new-password" placeholder="Key stays hidden"
+                onPaste={paste} disabled={locked} required minLength={32} maxLength={512} />
+            </Field>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button className={btnPrimary} type="submit" disabled={locked}>{saving ? 'Checking…' : 'Check and save'}</button>
+            {st.relayConfigured && <button type="button" className={btnSecondary} disabled={saving}
+              onClick={() => { setEditing(false); setProblem(''); }}>Cancel</button>}
+            <span className="text-xs text-theme-text-dim">Saves on the display PC after a successful check. No restart needed.</span>
+          </div>
+        </form>
+      ) : (
+        <div className="flex flex-col gap-2 text-sm">
+          <span className="break-all text-theme-text-dim">{st.relayOrigin} · {st.relaySource === 'admin' ? 'Saved on display PC' : 'From server environment'}</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className={btnSecondary} disabled={locked}
+              onClick={() => { setNotice(''); setProblem(''); probe.mutate(); }}>
+              {probe.isPending ? 'Checking…' : 'Check relay'}
+            </button>
+            <button type="button" className={btnSecondary} disabled={locked}
+              onClick={() => { setEditing(true); setNotice(''); setProblem(''); probe.reset(); }}>Change settings</button>
+            {st.relaySource === 'admin' && s.streamMode === 'direct' && (
+              <button type="button" className={btnSecondary} disabled={locked} onClick={() => void changeRelay(true)}>Remove settings</button>
+            )}
+          </div>
           {probe.data && <span className="text-emerald-400">{probe.data.message}</span>}
           {probe.error && <span role="alert" className="text-red-400">{probe.error.message}</span>}
         </div>
-      )}
+      ))}
+      {notice && <span role="status" className="text-sm text-emerald-400">{notice}</span>}
+      {problem && <span role="alert" className="text-sm text-red-400">{problem}</span>}
       {update.error && <span role="alert" className="text-sm text-red-400">{update.error.message}</span>}
     </CollapsibleCard>
   );

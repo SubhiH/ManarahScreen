@@ -107,7 +107,9 @@ The title banner, the logo and a QR code each have a switch, a place and a size.
 
 - **Direct** sends one copy to each platform from the display PC.
 - **Relay** sends one copy to the MIC relay for forwarding. It requests an eight-second buffer on top of platform delay. A short network gap may use that reserve. A sustained shortage of bandwidth can still lower quality.
-- Deploy the service described in the [website developer handoff](STREAMING_RELAY.md) first. Install dependencies, rebuild, set the bare HTTPS origin in `STREAM_RELAY_URL` and the dedicated key in `STREAM_RELAY_KEY` in the PC's `.env`, then restart ManarahScreen. Use **Check relay** to test the secure connection without sending video. Then select **Relay**. Verify actual publication on each platform during a controlled test.
+- Once the [relay service](STREAMING_RELAY.md) is available, open **Admin → Settings → Muse → Streaming relay** on the MIC website. Press **Show the relay settings** and **Copy both lines**.
+- On the display PC, open ManarahScreen Admin on localhost. Under **Live Stream → Setup → Upload route**, paste into either field. If already configured, press **Change settings** first. Press **Check and save** to test without sending video. Once it succeeds choose **Relay** and verify playback during a controlled broadcast.
+- The PC stores the verified URL and key in its local SQLite database. Protect this file and its backups. Failed checks leave existing settings intact. Changes apply immediately without a restart. To use the optional `STREAM_RELAY_URL` and `STREAM_RELAY_KEY` environment defaults again, choose **Direct**, then **Remove settings**.
 - The relay receives stream addresses and keys. Google and Facebook account tokens stay on the PC. Use only a trusted relay. If the initial connection fails, the stream cannot start. If it drops during a broadcast, the PC retries the relay. To switch back, stop the stream, wait for buffered video to finish, choose **Direct** and start again.
 
 ### From the website (Muse)

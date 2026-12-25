@@ -10,7 +10,8 @@ import {
   type FacebookHealth,
 } from './facebook';
 import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
-import { RelayClient, relayConfig, requireRelay } from './relay';
+import { RelayClient } from './relay';
+import { currentRelay, requireRelay } from './relay-settings';
 import { streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
 import {
@@ -80,6 +81,8 @@ let facebookBusy = false;
 export type StreamOverview = StreamStatus & {
   logProblem?: string;
   relayConfigured: boolean;
+  relayOrigin?: string;
+  relaySource?: 'admin' | 'environment';
   draining: boolean;
   nextStart: ReturnType<typeof planStreamStart>;
   title: string;
@@ -408,12 +411,15 @@ export function streamOverview(): StreamOverview {
   const now = Date.now();
   const status = streamer.status();
   const { fb, yt, plan } = streamTargets(s);
+  const relay = currentRelay();
   const youtubeSince = sendingSince('youtube', status);
   const facebookSince = sendingSince('facebook', status);
   return {
     ...status,
     logProblem: streamLogProblem(),
-    relayConfigured: !!relayConfig(),
+    relayConfigured: !!relay,
+    relayOrigin: relay?.origin,
+    relaySource: relay?.source,
     draining,
     nextStart: plan,
     title: s.streamTitle,

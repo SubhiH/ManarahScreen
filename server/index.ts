@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import { relayConfig, RelayError, testRelayConnection } from './relay';
+import { RelayError, testRelayConnection } from './relay';
+import { checkRelaySettings, currentRelay, requireRelay, storeRelay } from './relay-settings';
 import express, { Request, Response } from 'express';
 import cookieParser from 'cookie-parser';
 import path from 'node:path';
@@ -658,8 +659,8 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
       res.status(409).json({ error: 'Stop streaming before changing the upload route.' });
       return;
     }
-    if (body.streamMode === 'relay' && !relayConfig()) {
-      res.status(400).json({ error: 'Configure the relay URL and key on the display PC first.' });
+    if (body.streamMode === 'relay' && !currentRelay()) {
+      res.status(400).json({ error: 'Set up the relay under Upload route first.' });
       return;
     }
   }
@@ -843,6 +844,37 @@ app.get('/api/admin/stream/logs', requireAdmin, async (_req, res) => {
   }
 });
 
+// A connection check can take several seconds. A scheduled stream could
+// start while it runs, so check the lock again before replacing credentials.
+function relaySettingsLocked(res: Response) {
+  if (!streamer.isOn() && !relayDraining()) return false;
+  res.status(409).json({ error: 'Wait for streaming to stop before changing relay settings.' });
+  return true;
+}
+
+app.put('/api/admin/stream/relay', requireAdmin, async (req, res) => {
+  if (relaySettingsLocked(res)) return;
+  try {
+    const settings = await checkRelaySettings(req.body?.origin, req.body?.key);
+    if (relaySettingsLocked(res)) return;
+    storeRelay(settings);
+    res.json({ ok: true });
+  } catch (error) {
+    const known = error instanceof RelayError;
+    res.status(known ? 400 : 500).json({ error: known ? error.message : 'Could not check and save the relay settings.' });
+  }
+});
+
+app.delete('/api/admin/stream/relay', requireAdmin, (_req, res) => {
+  if (relaySettingsLocked(res)) return;
+  if (getSettings().streamMode !== 'direct') {
+    res.status(409).json({ error: 'Select Direct before removing the saved relay settings.' });
+    return;
+  }
+  storeRelay(null);
+  res.json({ ok: true });
+});
+
 app.post('/api/admin/stream/check/:platform', requireAdmin, async (req, res) => {
   const { platform } = req.params;
   if (platform !== 'youtube' && platform !== 'facebook' && platform !== 'relay') {
@@ -851,7 +883,7 @@ app.post('/api/admin/stream/check/:platform', requireAdmin, async (req, res) => 
   }
   const started = Date.now();
   try {
-    const tests = { relay: testRelayConnection, youtube: testYoutubeConnection, facebook: testFacebookConnection };
+    const tests = { relay: () => testRelayConnection(requireRelay()), youtube: testYoutubeConnection, facebook: testFacebookConnection };
     const message = await tests[platform]();
     streamEvent('account.check', { platform, durationMs: Date.now() - started, ok: true });
     res.json({ message, checkedAt: Date.now() });
