@@ -644,29 +644,44 @@ export class Streamer {
       }
     }
     const since = Math.min(...live.map((p) => p.behindSince ?? now));
-    const rates = live.map((p) => rateOf(p.samples.filter((x) => x.at >= since).map((x) => ({ at: x.at, n: x.taken }))));
-    if (rates.some((r) => r === undefined)) return;
-    const total = (rates.reduce((sum: number, r) => sum + r!, 0) * 8) / 1000;
+    // Distinguish the destinations triggering a reduction from the other
+    // copies sharing the encoder. Pipe input is not a network speed test.
+    const destinations = [];
+    let bytesPerSecond = 0;
+    for (const p of live) {
+      const rate = rateOf(p.samples.filter((x) => x.at >= since).map((x) => ({ at: x.at, n: x.taken })));
+      if (rate === undefined) return;
+      bytesPerSecond += rate;
+      destinations.push({
+        platform: p.status.id,
+        triggered: slow.includes(p),
+        behindSeconds: Number((p.behind ?? 0).toFixed(1)),
+        pusherInputKbps: Math.round((rate * 8) / 1000),
+      });
+    }
+    const total = (bytesPerSecond * 8) / 1000;
     const perCopy = Math.max(50, total / live.length);
     // Bytes accepted by FFmpeg are only a proxy for throughput. Bound each
     // reduction so a brief dip cannot send a 720p stream straight to 360p.
     const fits = perCopy * UPLOAD_HEADROOM;
     const target = LEVELS.findIndex((l, i) => i > this.level && levelKbps(l) <= fits);
     const next = Math.min(this.level + 2, target < 0 ? LEVELS.length - 1 : target);
+    if (next <= this.level && this.floorWarned) return;
+    const details = destinations
+      .map((d) => `${d.platform} ${d.behindSeconds}s queued (${d.pusherInputKbps} kbps into FFmpeg)${d.triggered ? ' [slow]' : ''}`)
+      .join(', ');
+    const pressure = { destinations, pusherInputKbps: Math.round(total) };
     if (next <= this.level) {
-      if (!this.floorWarned) {
-        this.floorWarned = true;
-        this.log(`video queued even at the lowest quality (about ${mbps(total)} for ${live.length})`);
-      }
+      this.floorWarned = true;
+      streamEvent('quality.floor', pressure);
+      this.log(`video queued even at the lowest quality — ${details}`);
       return;
     }
     this.sample();
     this.level = next;
     const l = LEVELS[next];
-    streamEvent('quality.reduced', { height: l.height, targetKbps: l.videoKbps, pusherInputKbps: Math.round(total) });
-    this.log(
-      `video queued for ${live.length} platform(s) (about ${mbps(total)} in total) — lowering to ${l.height}p at ${l.videoKbps} kbps`,
-    );
+    streamEvent('quality.reduced', { height: l.height, targetKbps: l.videoKbps, ...pressure });
+    this.log(`${details} — lowering to ${l.height}p at ${l.videoKbps} kbps`);
     this.newRecordingWanted = 'lowering the quality to fit the upload';
   }
 
@@ -986,10 +1001,6 @@ function rateOf(samples: { at: number; n: number }[]): number | undefined {
   const b = samples[samples.length - 1];
   const span = (b.at - a.at) / 1000;
   return span * 1000 >= SUSTAINED_MS ? Math.max(0, (b.n - a.n) / span) : undefined;
-}
-
-function mbps(kbps: number): string {
-  return `${(kbps / 1000).toFixed(1)} Mbit/s`;
 }
 
 function readLines(stream: NodeJS.ReadableStream, onLine: (line: string) => void) {
