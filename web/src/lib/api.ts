@@ -56,6 +56,7 @@ export const api = {
         adminConfigured: boolean;
         streamOn: boolean;
         streamQuality: '720p' | '1080p';
+        streamUploadMbps: number;
         streamYoutubeEnabled: boolean;
         streamYoutubeUrl: string;
         streamYoutubeKey: string;

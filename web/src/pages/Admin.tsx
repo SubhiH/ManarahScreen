@@ -775,10 +775,13 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
       <FacebookCard s={s} save={save} st={st} />
       <WebsiteRequestsCard s={s} save={save} />
 
-      <CollapsibleCard title="Quality" summary={s.streamQuality}>
+      <CollapsibleCard
+        title="Quality"
+        summary={s.streamUploadMbps ? `${s.streamQuality} · ${s.streamUploadMbps} Mbps upload` : s.streamQuality}
+      >
         <Field
-          label="Resolution"
-          hint="Each stream starts at the selected resolution. Allow about 3.5 Mbit/s per platform at 720p or 5 at 1080p. If video keeps falling behind, quality drops for that stream only."
+          label="Maximum resolution"
+          hint="At full quality each platform needs about 3.5 Mbps for 720p or 5 Mbps for 1080p. If video falls behind, quality can drop during the stream."
         >
           <div className="flex gap-2">
             {(['720p', '1080p'] as const).map((q) => (
@@ -798,8 +801,59 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
             ))}
           </div>
         </Field>
+        <UploadSpeed key={s.streamUploadMbps} saved={s.streamUploadMbps} />
+        <StartEstimate plan={st?.nextStart} />
       </CollapsibleCard>
     </>
+  );
+}
+
+function UploadSpeed({ saved }: { saved: number }) {
+  const [value, setValue] = useState(saved ? String(saved) : '');
+  const qc = useQueryClient();
+  const update = useMutation({
+    mutationFn: () => api.adminPutSettings({ streamUploadMbps: Number(value) }),
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: ['admin-settings'] }),
+      qc.invalidateQueries({ queryKey: ['admin-stream'] }),
+    ]),
+  });
+  return (
+    <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); update.mutate(); }}>
+      <Field
+        label="Measured upload speed (Mbps)"
+        hint="Use the display PC’s upload test with streaming stopped. The next stream shares up to 80% of that speed across destinations when possible. Clear and save to start at full quality."
+      >
+        <input
+          className={cn(inputCls, 'max-w-48')}
+          type="number"
+          inputMode="decimal"
+          min="0"
+          step="any"
+          placeholder="Optional"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+        />
+      </Field>
+      <button className={cn(btnPrimary, 'self-start')} type="submit" disabled={update.isPending || Number(value) === saved}>
+        Save upload speed
+      </button>
+      {update.error && <span role="alert" className="text-sm text-red-400">{update.error.message}</span>}
+    </form>
+  );
+}
+
+function StartEstimate({ plan }: { plan: StreamStatus['nextStart'] }) {
+  if (!plan?.copies) return null;
+  const perCopy = plan.copies === 1 ? 'video' : 'video per platform';
+  return (
+    <StatusRow
+      label="Next stream"
+      tone={plan.overBudget ? 'bad' : 'off'}
+      text={`${plan.height}p · ${plan.videoKbps} kbps ${perCopy} · about ${fmtMbps(plan.totalKbps)} total upload`}
+    >
+      {plan.overBudget && <span>Even the lowest setting exceeds the upload budget. Try fewer destinations or a faster connection.</span>}
+    </StatusRow>
   );
 }
 
@@ -976,6 +1030,7 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
           />
         )}
       </div>
+      <StartEstimate plan={st.nextStart} />
       {(yt.connected || fb.connected) && (
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className={btnSecondary} disabled={pending} onClick={checkConnections}>

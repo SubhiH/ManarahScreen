@@ -143,7 +143,8 @@ The server writes asynchronously to `stream-logs` beside its database. It limits
 
 ### Notes
 
-- Each stream starts at the selected quality. Allow about 3.5 Mbit/s per platform at 720p or 5 at 1080p. A stalled destination reconnects independently. If video continues to queue, quality can drop for the rest of that stream, causing a short pause.
+- **Quality → Measured upload speed (Mbps)** is optional. Test the display PC with streaming stopped and enter the upload result. Save it to plan the next start, including website and scheduled starts. The server budgets 80% of this speed across the configured destinations, including audio and estimated overhead. Check **Next stream** for the resulting settings. Clear the field and save to start at the full selected quality again.
+- At full quality allow about 3.5 Mbit/s per platform at 720p or 5 at 1080p. Each platform needs its own upload. If video continues to queue, quality can drop for the rest of that stream, causing a short pause. At minimum quality the server can drop stale video and reconnect an output that is still at least 15 seconds behind and failing to catch up. This can interrupt that output briefly. A persistently slow connection may require streaming to fewer platforms.
 - If the server restarts while streaming, it resumes on its own (on the same YouTube video and Facebook live video when they're connected).
 - If the display has no microphone, the stream carries silence (platforms expect a sound track) and the Sound check says so.
 - If the camera or recording freezes, the display restarts the recording by itself within about 10 seconds.

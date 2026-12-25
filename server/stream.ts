@@ -87,7 +87,7 @@ export type StreamStatus = {
 };
 
 /**
- * Start at the selected quality and adapt to sustained backpressure.
+ * Treat the selected quality as a ceiling and adapt to sustained backpressure.
  */
 type Level = { height: number; videoKbps: number; audioKbps: number };
 const LEVELS: Level[] = [
@@ -105,6 +105,17 @@ const TOP_LEVEL: Record<StreamQuality, number> = { '1080p': 0, '720p': 1 };
 function levelKbps(l: Level): number {
   return Math.round((l.videoKbps + l.audioKbps) * 1.08);
 }
+/** Use only an explicit upload measurement here. Leave 20% for fluctuations
+ * and other traffic, dividing the remaining capacity across actual targets. */
+export function planStreamStart(quality: StreamQuality, uploadMbps: number, copies: number) {
+  const budget = uploadMbps > 0 ? uploadMbps * 1000 * 0.8 : Infinity;
+  let level = TOP_LEVEL[quality];
+  while (level < LEVELS.length - 1 && copies * levelKbps(LEVELS[level]) > budget) level++;
+  const { height, videoKbps } = LEVELS[level];
+  const totalKbps = levelKbps(LEVELS[level]) * copies;
+  return { level, copies, height, videoKbps, totalKbps, overBudget: totalKbps > budget };
+}
+
 /** A platform this many seconds behind (video waiting to upload) gets a lower quality. */
 const BEHIND_LIMIT_S = 8;
 /** How far back the upload speed is measured. */
@@ -121,6 +132,10 @@ const SUSTAINED_MS = 6_000;
 const UPLOAD_HEADROOM = 0.6;
 /** Give a blocked connection one fresh attempt before reducing the shared encode. */
 const STALL_MS = 15_000;
+/** At the lowest quality a trickle of data can keep the socket alive while
+ * the queue grows indefinitely. Discard stale video, spacing out retries. */
+const FLOOR_BACKLOG_S = 15;
+const FLOOR_RECOVERY_MS = 30_000;
 const RECOVERY_WINDOW_MS = 90_000;
 const SAMPLE_MS = 10_000;
 const FPS = 30;
@@ -191,7 +206,7 @@ type Pusher = {
   writing: boolean;
   /** Bytes queued for this pusher process; minus what's still queued = what it took. */
   written: number;
-  samples: { at: number; taken: number }[];
+  samples: { at: number; taken: number; queued: number }[];
   behind?: number;
   /** Since when it has been SATURATED_S or more behind. */
   behindSince?: number;
@@ -301,12 +316,12 @@ export class Streamer {
       : `FFmpeg could not start: ${err.message}`;
   }
 
-  start(quality: StreamQuality) {
+  start(quality: StreamQuality, plan = planStreamStart(quality, 0, 1)) {
     this.stopAll();
     this.on = true;
     this.hostCpuPct = undefined;
     this.topLevel = TOP_LEVEL[quality];
-    this.level = this.topLevel;
+    this.level = plan.level;
     this.floorWarned = false;
     this.newRecordingWanted = undefined;
     this.sourceError = undefined;
@@ -319,7 +334,7 @@ export class Streamer {
       this.checkUpload();
       if (Date.now() - this.sampledAt >= SAMPLE_MS) this.sample();
     }, 2_000);
-    this.log(`on at ${quality}`);
+    this.log(`on at ${plan.height}p, ${plan.videoKbps} kbps per destination`);
   }
 
   stop() {
@@ -620,7 +635,7 @@ export class Streamer {
       }
       if (p.status.state !== 'live') continue;
       const queued = p.queuedBytes;
-      p.samples.push({ at: now, taken: p.written - queued });
+      p.samples.push({ at: now, taken: p.written - queued, queued });
       trimSamples(p.samples, now);
       const rate = rateOf(p.samples.map((x) => ({ at: x.at, n: x.taken })));
       p.behind = queued / Math.max(made ?? nominal, nominal / 4);
@@ -634,6 +649,18 @@ export class Streamer {
       (p) => (p.behind ?? 0) >= BEHIND_LIMIT_S && now - (p.behindSince ?? now) >= SUSTAINED_MS,
     );
     if (!slow.length) return;
+    if (this.level === LEVELS.length - 1) {
+      for (const p of slow) {
+        if ((p.behind ?? 0) < FLOOR_BACKLOG_S) continue;
+        if (p.lastRecoveryAt !== undefined && now - p.lastRecoveryAt < FLOOR_RECOVERY_MS) continue;
+        // Allow a draining queue to catch up, even after a long slowdown.
+        const before = p.samples.filter((x) => now - x.at >= SUSTAINED_MS).at(-1);
+        if (!before || p.queuedBytes < before.queued) continue;
+        this.reconnect(p, 'backlog');
+        // Give the other destination a chance to catch up with capacity freed.
+        return;
+      }
+    }
     // A single bad route or a hung socket can block FFmpeg even on a fast link.
     // Flush that copy first, without restarting the other destination.
     const isolated = live.some((p) => (p.behind ?? 0) < SATURATED_S);
@@ -918,12 +945,14 @@ export class Streamer {
     });
   }
 
-  private reconnect(p: Pusher) {
+  private reconnect(p: Pusher, reason: 'stall' | 'backlog' = 'stall') {
     p.lastRecoveryAt = Date.now();
     streamEvent('destination.stall', {
-      platform: p.status.id, queuedBytes: p.queuedBytes, progressAgeMs: p.lastRecoveryAt - p.lastProgressAt, retryMs: p.retryMs,
+      platform: p.status.id, reason, behindSeconds: p.behind, queuedBytes: p.queuedBytes,
+      progressAgeMs: p.lastRecoveryAt - p.lastProgressAt, retryMs: p.retryMs,
     });
-    this.log(`${p.status.label}: stalled, reconnecting this destination`);
+    const problem = reason === 'backlog' ? `${Math.round(p.behind ?? 0)}s queued at minimum quality` : 'stalled';
+    this.log(`${p.status.label}: ${problem}, reconnecting this destination`);
     p.status = { ...p.status, state: 'retrying', message: 'Video stalled. Reconnecting…', liveSince: undefined };
     this.stopPusher(p, true);
     this.scheduleRetry(p);

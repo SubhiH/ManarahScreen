@@ -9,7 +9,7 @@ import {
   facebookUpdateTitle,
   type FacebookHealth,
 } from './facebook';
-import { type DestinationId, Streamer, StreamStatus } from './stream';
+import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
 import { streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
 import {
@@ -74,6 +74,7 @@ let facebookBusy = false;
 
 export type StreamOverview = StreamStatus & {
   logProblem?: string;
+  nextStart: ReturnType<typeof planStreamStart>;
   title: string;
   subtitle: string;
   /** Display tabs: whether the one on the display PC is open, and any other one seen. */
@@ -86,15 +87,22 @@ export type StreamOverview = StreamStatus & {
   schedule: ReturnType<typeof streamScheduleInfo> & { note?: string };
 };
 
-/** Throws with a message for the admin when there is nowhere to stream to. */
-export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
-  const s = getSettings();
+function streamTargets(s: SettingsShape) {
   const fb = facebookStatus();
   const yt = youtubeStatus();
   const facebookApi = s.streamFacebookEnabled && fb.connected;
   const facebookKey = s.streamFacebookEnabled && !!s.streamFacebookKey.trim();
   const youtubeApi = s.streamYoutubeEnabled && yt.connected;
   const youtubeKey = s.streamYoutubeEnabled && !!s.streamYoutubeKey.trim();
+  const copies = Number(youtubeApi || youtubeKey) + Number(facebookApi || facebookKey);
+  const plan = planStreamStart(s.streamQuality, s.streamUploadMbps, copies);
+  return { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan };
+}
+
+/** Throws with a message for the admin when there is nowhere to stream to. */
+export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
+  const s = getSettings();
+  const { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan } = streamTargets(s);
   if (!facebookApi && !facebookKey && !youtubeApi && !youtubeKey) {
     streamEvent('stream.rejected', { from, youtubeAuthProblem: !!yt.problem, facebookAuthProblem: !!fb.problem });
     if (s.streamYoutubeEnabled && yt.problem) throw new Error(yt.problem);
@@ -112,10 +120,12 @@ export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
   streamEvent('stream.start', {
     from,
     quality: s.streamQuality,
+    uploadMbps: s.streamUploadMbps || undefined,
+    plan,
     youtube: youtubeApi ? 'account' : youtubeKey ? 'key' : s.streamYoutubeEnabled ? 'unavailable' : 'off',
     facebook: facebookApi ? 'page' : facebookKey ? 'key' : s.streamFacebookEnabled ? 'unavailable' : 'off',
   });
-  streamer.start(s.streamQuality);
+  streamer.start(s.streamQuality, plan);
   saveSettings({ streamOn: true });
   console.log(`[stream] go live (${from}): "${s.streamTitle}"`);
 
@@ -362,22 +372,24 @@ export function streamOverview(): StreamOverview {
   const s = getSettings();
   const now = Date.now();
   const status = streamer.status();
+  const { fb, yt, plan } = streamTargets(s);
   const youtubeSince = sendingSince('youtube', status);
   const facebookSince = sendingSince('facebook', status);
   return {
     ...status,
     logProblem: streamLogProblem(),
+    nextStart: plan,
     title: s.streamTitle,
     subtitle: s.streamSubtitle,
     displayOpen: now - localDisplaySeen < DISPLAY_SEEN_MS,
     otherDisplay: remoteDisplay && now - remoteDisplay.at < DISPLAY_SEEN_MS ? remoteDisplay.ip : undefined,
     youtube: {
-      ...youtubeStatus(),
+      ...yt,
       note: youtubeNote,
       health: health && youtubeSince && health.checkedAt >= youtubeSince ? health : undefined,
     },
     facebook: {
-      ...facebookStatus(),
+      ...fb,
       viaPage: facebookLiveId !== null || undefined,
       note: facebookNote,
       health: facebookReport && facebookSince && facebookReport.checkedAt >= facebookSince ? facebookReport : undefined,

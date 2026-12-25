@@ -129,6 +129,7 @@ export type SettingsShape = {
   // Streaming to YouTube / a Facebook Page from the display PC (server/stream.ts).
   streamOn: boolean;                // Go Live pressed and not stopped; survives a restart
   streamQuality: '720p' | '1080p';
+  streamUploadMbps: number;         // operator's upload speed test, 0 = no starting limit
   streamYoutubeEnabled: boolean;
   streamYoutubeUrl: string;
   streamYoutubeKey: string;         // secret: never sent to the display
@@ -211,6 +212,7 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   smartSwitchThresholdDb: -50,
   streamOn: false,
   streamQuality: '720p',
+  streamUploadMbps: 0,
   streamYoutubeEnabled: true,
   streamYoutubeUrl: 'rtmps://a.rtmps.youtube.com/live2',
   streamYoutubeKey: '',

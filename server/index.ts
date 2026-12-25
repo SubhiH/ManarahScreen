@@ -87,6 +87,7 @@ app.get('/api/settings/public', (_req, res) => {
     masjidalEmail,
     masjidalPassword,
     adminPinHash,
+    streamUploadMbps,
     streamYoutubeKey,
     streamFacebookKey,
     youtubeClientId,
@@ -647,6 +648,10 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
   }
   if (body.streamQuality !== undefined && !['720p', '1080p'].includes(body.streamQuality)) {
     res.status(400).json({ error: 'streamQuality must be 720p or 1080p' });
+    return;
+  }
+  if (body.streamUploadMbps !== undefined && (!Number.isFinite(body.streamUploadMbps) || body.streamUploadMbps < 0)) {
+    res.status(400).json({ error: 'Enter a non-negative upload speed in Mbps.' });
     return;
   }
   for (const key of ['streamYoutubeEnabled', 'streamFacebookEnabled'] as const) {
