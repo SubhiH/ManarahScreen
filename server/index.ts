@@ -56,6 +56,7 @@ import {
   stopStream,
   streamer,
   relayDraining,
+  relayTestActive,
   streamOverview,
   testRelayUpload,
   tickStreamSchedule,
@@ -656,8 +657,8 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
       res.status(400).json({ error: 'streamMode must be direct or relay' });
       return;
     }
-    if (body.streamMode !== getSettings().streamMode && (streamer.isOn() || relayDraining())) {
-      res.status(409).json({ error: 'Stop streaming before changing the upload route.' });
+    if (body.streamMode !== getSettings().streamMode && (streamer.isOn() || relayDraining() || relayTestActive())) {
+      res.status(409).json({ error: 'Wait for streaming or the upload test to finish before changing the upload route.' });
       return;
     }
     if (body.streamMode === 'relay' && !currentRelay()) {
@@ -848,8 +849,8 @@ app.get('/api/admin/stream/logs', requireAdmin, async (_req, res) => {
 // A connection check can take several seconds. A scheduled stream could
 // start while it runs, so check the lock again before replacing credentials.
 function relaySettingsLocked(res: Response) {
-  if (!streamer.isOn() && !relayDraining()) return false;
-  res.status(409).json({ error: 'Wait for streaming to stop before changing relay settings.' });
+  if (!streamer.isOn() && !relayDraining() && !relayTestActive()) return false;
+  res.status(409).json({ error: 'Wait for streaming or the upload test to finish before changing relay settings.' });
   return true;
 }
 
@@ -876,9 +877,11 @@ app.delete('/api/admin/stream/relay', requireAdmin, (_req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/admin/stream/relay/upload-test', requireAdmin, async (_req, res) => {
+app.post('/api/admin/stream/relay/upload-test', requireAdmin, async (req, res) => {
   try {
-    res.json(await testRelayUpload());
+    const pending = testRelayUpload(req.body?.delayed === true);
+    if (pending) res.json(await pending);
+    else res.status(202).json({ scheduled: true });
   } catch (error) {
     const known = error instanceof RelayError;
     res.status(known ? 400 : 500).json({ error: known ? error.message : 'Could not test the relay upload.' });

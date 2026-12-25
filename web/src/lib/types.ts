@@ -145,6 +145,10 @@ export type StreamDestinationStatus = {
   sendKbps?: number;
 };
 
+export type RelayUploadResult = { at: number } & (
+  { kbps: number; ms: number; complete: boolean } | { error: string }
+);
+
 /** Keep in sync with StreamOverview in server/stream-control.ts. */
 export type StreamStatus = {
   on: boolean;
@@ -153,6 +157,11 @@ export type StreamStatus = {
   relayConfigured: boolean;
   relayOrigin?: string;
   relaySource?: 'admin' | 'environment';
+  uploadTests?: {
+    active?: 'waiting' | 'instant' | 'delayed';
+    instant?: RelayUploadResult;
+    delayed?: RelayUploadResult;
+  };
   relay?: {
     connected: boolean; behind: number; pendingBytes: number;
     disconnects: number; recentlyDropped: boolean; mediaSeconds: number; receiveKbps?: number;

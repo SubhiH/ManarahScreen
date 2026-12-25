@@ -29,6 +29,7 @@ import type {
   LiveSlot,
   OverlayPlace,
   PostPrayerDhikr,
+  RelayUploadResult,
   StreamDestinationStatus,
   StreamOverlay,
   StreamSlot,
@@ -810,6 +811,25 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
   );
 }
 
+function UploadTestResult({ label, result }: { label: string; result: RelayUploadResult }) {
+  const passed = 'kbps' in result && result.complete && result.kbps >= 3400;
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-2">
+      <strong>{label}</strong>
+      <span className="text-xs text-theme-text-dim">{new Date(result.at).toLocaleString()}</span>
+      {'error' in result ? <span className="text-red-400">{result.error}</span> : (
+        <span className={passed ? 'text-emerald-400' : 'text-amber-400'}>
+          Relay received {(result.kbps / 1000).toFixed(2)} Mbps over {(result.ms / 1000).toFixed(1)}s.{' '}
+          {!result.complete ? 'Test interrupted. Check the connection before going live.'
+            : result.kbps < 393 ? 'Below the estimated minimum for 360p. Check for competing uploads and retest before going live.'
+            : result.kbps < 3400 ? 'Below the full 720p target of about 3.4 Mbps.'
+            : 'Reached the full 720p target in this test.'}
+        </span>
+      )}
+    </div>
+  );
+}
+
 function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const qc = useQueryClient();
   const update = useMutation({
@@ -826,8 +846,20 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const origin = useRef<HTMLInputElement>(null);
   const key = useRef<HTMLInputElement>(null);
   const probe = useConnectionTest('relay');
-  const test = useMutation({ mutationFn: api.adminTestRelayUpload });
-  const locked = !st || st.on || st.draining || update.isPending || saving || probe.isPending || test.isPending;
+  const test = useMutation({
+    mutationFn: api.adminTestRelayUpload,
+    onSettled: () => qc.invalidateQueries({ queryKey: ['admin-stream'] }),
+  });
+  const tests = st?.uploadTests;
+  const active = tests?.active;
+  const locked = !st || st.on || st.draining || update.isPending || saving || probe.isPending || test.isPending || !!active;
+
+  function testUpload(mode: 'instant' | 'delayed') {
+    setProblem('');
+    setNotice('');
+    probe.reset();
+    test.mutate(mode);
+  }
 
   function paste(e: React.ClipboardEvent<HTMLInputElement>) {
     const text = e.clipboardData.getData('text');
@@ -917,9 +949,11 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
               onClick={() => { setNotice(''); setProblem(''); probe.mutate(); }}>
               {probe.isPending ? 'Checking…' : 'Check relay'}
             </button>
-            <button type="button" className={btnSecondary} disabled={locked}
-              onClick={() => { setProblem(''); setNotice(''); probe.reset(); test.mutate(); }}>
-              {test.isPending ? 'Testing upload…' : 'Test relay upload'}
+            <button type="button" className={btnSecondary} disabled={locked} onClick={() => testUpload('instant')}>
+              {active === 'instant' || (test.isPending && test.variables === 'instant') ? 'Testing upload…' : 'Test relay upload'}
+            </button>
+            <button type="button" className={btnSecondary} disabled={locked} onClick={() => testUpload('delayed')}>
+              {active === 'delayed' ? 'Testing upload…' : 'Start test in 5 seconds'}
             </button>
             <button type="button" className={btnSecondary} disabled={locked}
               onClick={() => { setEditing(true); setNotice(''); setProblem(''); probe.reset(); }}>Change settings</button>
@@ -928,18 +962,16 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
             )}
           </div>
           <span className="text-xs text-theme-text-dim">
-            The 12-second upload test sends up to 4.5 Mbps of test data from the display PC. It uses no camera and creates no broadcasts.
+            Both tests send up to 4.5 Mbps for 12 seconds without using the camera or going live.
+            For the delayed test, disconnect remote desktop immediately and return in about 30 seconds. This PC saves both results here.
           </span>
           {test.error && <span role="alert" className="text-red-400">{test.error.message}</span>}
-          {test.data && (
-            <span role="status" className={test.data.complete && test.data.kbps >= 3400 ? 'text-emerald-400' : 'text-amber-400'}>
-              Relay received {(test.data.kbps / 1000).toFixed(2)} Mbps over {(test.data.ms / 1000).toFixed(1)}s.{' '}
-              {!test.data.complete ? 'Test interrupted. Check the connection before going live.'
-                : test.data.kbps < 393 ? 'Below the estimated minimum for 360p. Check for competing uploads and retest before going live.'
-                : test.data.kbps < 3400 ? 'Below the full 720p target of about 3.4 Mbps.'
-                : 'Reached the full 720p target in this test.'}
-            </span>
-          )}
+          <div className="flex flex-col gap-1" role="status">
+            {active === 'waiting' && <strong className="text-theme-accent">Test scheduled. Disconnect remote desktop now.</strong>}
+            {active === 'delayed' && <strong>Delayed upload test running…</strong>}
+            {tests?.instant && active !== 'instant' && <UploadTestResult label="Instant" result={tests.instant} />}
+            {tests?.delayed && !['waiting', 'delayed'].includes(active ?? '') && <UploadTestResult label="Delayed" result={tests.delayed} />}
+          </div>
           {probe.data && <span className="text-emerald-400">{probe.data.message}</span>}
           {probe.error && <span role="alert" className="text-red-400">{probe.error.message}</span>}
         </div>

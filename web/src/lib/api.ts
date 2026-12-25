@@ -154,8 +154,11 @@ export const api = {
     j<{ ok: true }>('/api/admin/stream/relay', {
       method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ origin, key }),
     }),
-  adminTestRelayUpload: () =>
-    j<{ kbps: number; ms: number; complete: boolean }>('/api/admin/stream/relay/upload-test', { method: 'POST' }),
+  adminTestRelayUpload: (mode: 'instant' | 'delayed') =>
+    j('/api/admin/stream/relay/upload-test', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ delayed: mode === 'delayed' }),
+    }),
   adminRemoveRelay: () => j<{ ok: true }>('/api/admin/stream/relay', { method: 'DELETE' }),
   adminCheckStreamConnection: (platform: 'youtube' | 'facebook' | 'relay') =>
     j<{ message: string; checkedAt: number }>(`/api/admin/stream/check/${platform}`, { method: 'POST' }),

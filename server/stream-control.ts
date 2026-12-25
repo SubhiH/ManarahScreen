@@ -46,23 +46,71 @@ const HEALTH_MS = 20_000;
 /** Bumped by every Go live / Stop, so a slow YouTube answer for an old stream is dropped. */
 let generation = 0;
 let draining = false;
-let uploadTest: RelayClient | undefined;
+type TestMode = 'instant' | 'delayed';
+type UploadResult = Awaited<ReturnType<RelayClient['testUpload']>> | { error: string };
+type UploadTest = { client: RelayClient; mode: TestMode; origin: string; timer?: NodeJS.Timeout };
+let uploadTest: UploadTest | undefined;
 
-export async function testRelayUpload() {
-  if (streamer.isOn() || draining || uploadTest) throw new RelayError('Wait for streaming or the current upload test to finish.');
-  const client = new RelayClient(requireRelay());
-  const loop = startLoopMonitor();
-  uploadTest = client;
+export function relayTestActive() {
+  return !!uploadTest;
+}
+
+// Keep one result of each kind so a reconnect or page reload preserves the comparison.
+function uploadTestStatus(origin: string) {
+  function last(mode: TestMode) {
+    const row = cacheRead<{ origin: string; result: UploadResult }>('stream:upload-test:' + mode);
+    if (row?.value.origin === origin) return { at: row.updatedAt, ...row.value.result };
+  }
+  return {
+    active: uploadTest?.timer ? 'waiting' as const : uploadTest?.mode,
+    instant: last('instant'),
+    delayed: last('delayed'),
+  };
+}
+
+function finishUploadTest(test: UploadTest, result: UploadResult) {
+  if (uploadTest !== test) return;
+  uploadTest = undefined;
   try {
-    const result = await client.testUpload();
-    streamEvent('relay.upload_test', { ...result, ...loop.sample() });
+    cacheWrite('stream:upload-test:' + test.mode, { origin: test.origin, result });
+  } catch {
+    streamEvent('relay.upload_test_save_failed', { mode: test.mode });
+  }
+}
+
+export function testRelayUpload(delayed = false) {
+  if (streamer.isOn() || draining || uploadTest) throw new RelayError('Wait for streaming or the current upload test to finish.');
+  const config = requireRelay();
+  const test: UploadTest = {
+    client: new RelayClient(config), mode: delayed ? 'delayed' : 'instant',
+    origin: 'https://' + new URL(config.endpoint).host,
+  };
+  uploadTest = test;
+  if (!delayed) return runUploadTest(test);
+
+  // The browser can go away immediately. Only the display server owns the timer.
+  test.timer = setTimeout(() => {
+    if (uploadTest !== test) return;
+    test.timer = undefined;
+    // Errors are recorded by runUploadTest for the returning admin.
+    void runUploadTest(test).catch(() => {});
+  }, 5000);
+  streamEvent('relay.upload_test_scheduled', { delayMs: 5000 });
+}
+
+async function runUploadTest(test: UploadTest) {
+  const loop = startLoopMonitor();
+  try {
+    const result = await test.client.testUpload();
+    streamEvent('relay.upload_test', { mode: test.mode, ...result, ...loop.sample() });
+    finishUploadTest(test, result);
     return result;
   } catch (error) {
-    streamEvent('relay.upload_test_failed', { reason: streamFailure(error), ...loop.sample() });
+    streamEvent('relay.upload_test_failed', { mode: test.mode, reason: streamFailure(error), ...loop.sample() });
+    finishUploadTest(test, { error: error instanceof RelayError ? error.message : 'Could not test the relay upload.' });
     throw error;
   } finally {
     loop.stop();
-    if (uploadTest === client) uploadTest = undefined;
   }
 }
 
@@ -103,6 +151,7 @@ export type StreamOverview = StreamStatus & {
   relayConfigured: boolean;
   relayOrigin?: string;
   relaySource?: 'admin' | 'environment';
+  uploadTests?: ReturnType<typeof uploadTestStatus>;
   draining: boolean;
   nextStart: ReturnType<typeof planStreamStart>;
   title: string;
@@ -136,7 +185,7 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
   if (streamer.isOn() && streamer.status().relay) throw new Error('Stop the current relay stream first.');
   // A scheduled or remote start takes priority. Reuse the test session ID
   // so the service can replace its socket even before seeing the close.
-  const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay(), uploadTest?.sessionId) : undefined;
+  const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay(), uploadTest?.client.sessionId) : undefined;
   const { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan } = streamTargets(s);
   if (!facebookApi && !facebookKey && !youtubeApi && !youtubeKey) {
     streamEvent('stream.rejected', { from, youtubeAuthProblem: !!yt.problem, facebookAuthProblem: !!fb.problem });
@@ -144,8 +193,12 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
     if (s.streamFacebookEnabled && fb.problem) throw new Error(fb.problem);
     throw new Error('Turn on YouTube or Facebook below and connect it (or add its stream key) first.');
   }
-  uploadTest?.stop();
-  uploadTest = undefined;
+  if (uploadTest) {
+    clearTimeout(uploadTest.timer);
+    uploadTest.client.stop();
+    streamEvent('relay.upload_test_cancelled', { mode: uploadTest.mode });
+    finishUploadTest(uploadTest, { error: 'Cancelled because a stream started.' });
+  }
   endBroadcast();
   if (streamer.isOn()) {
     streamer.stop();
@@ -444,6 +497,7 @@ export function streamOverview(): StreamOverview {
     relayConfigured: !!relay,
     relayOrigin: relay?.origin,
     relaySource: relay?.source,
+    uploadTests: relay && uploadTestStatus(relay.origin),
     draining,
     nextStart: plan,
     title: s.streamTitle,
