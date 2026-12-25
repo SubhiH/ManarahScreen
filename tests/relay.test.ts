@@ -4,9 +4,10 @@ import { once } from 'node:events';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
-import { RelayClient, RelayRecovery, relayConfig } from '../server/relay';
+import { RelayClient, RelayRecovery, relayConfig, relayReceiveRate } from '../server/relay';
 import { parseRelayPaste } from '../web/src/lib/relayPaste';
-import { planStreamStart, Streamer } from '../server/stream';
+import { planStreamStart, relayBacklogLevel, Streamer } from '../server/stream';
+import { startLoopMonitor } from '../server/stream-log';
 
 const key = 'test-only'.repeat(5);
 
@@ -49,6 +50,43 @@ test('a new pair never borrows credentials from the environment', (t) => {
   assert.equal(relayConfig({ origin: 'https://new.example/../', key }), undefined);
   assert.equal(relayConfig({ origin: 'https://new.example', key: 'short' }), undefined);
   assert.equal(relayConfig({ origin: 'https://new.example', key })?.endpoint, 'wss://new.example/api/relay/video');
+});
+
+test('event loop timing records milliseconds and resets per interval', async (t) => {
+  const loop = startLoopMonitor();
+  t.after(() => loop.stop());
+  assert.equal(loop.sample(), undefined);
+  await delay(100);
+  const sample = loop.sample();
+  assert.ok(sample && sample.eventLoopP99Ms > 0 && sample.eventLoopMaxMs >= sample.eventLoopP99Ms);
+  assert.equal(loop.sample(), undefined);
+});
+
+test('sustained backlog fits one relay upload with headroom in a single change', () => {
+  const samples = [0, 1, 2, 3, 4, 5].map(i => ({ at: i * 1000, bytes: i * 29250 }));
+  assert.deepEqual(relayReceiveRate(samples, 5500), { kbps: 234, sustained: true });
+  const start = planStreamStart('720p', 4.39, 1);
+  assert.equal(start.videoKbps, 3000);
+  assert.equal(planStreamStart('720p', 0.234, 1).totalKbps, 393);
+  for (const [rate, expected] of [[234, 300], [800, 450], [1200, 700], [1700, 1000], [2200, 1400], [3000, 2000]]) {
+    const plan = planStreamStart('720p', rate / 1000, 1);
+    assert.equal(plan.videoKbps, expected);
+    assert.equal(relayBacklogLevel(start.level, rate), plan.level);
+  }
+  assert.equal(relayBacklogLevel(start.level, undefined), start.level + 1);
+  assert.equal(relayBacklogLevel(start.level, 0), start.level + 1);
+  assert.equal(relayBacklogLevel(start.level + 2, 5000), start.level + 3);
+  assert.equal(planStreamStart('720p', 4.39, 1).videoKbps, 3000);
+});
+
+test('short, stale, stalled and bursty reports cannot trigger a multi-level change', () => {
+  const samples = [0, 1, 2, 3, 4, 5].map(i => ({ at: i * 1000, bytes: i * 29250 }));
+  assert.equal(relayReceiveRate([], 5000), undefined);
+  assert.equal(relayReceiveRate(samples, 8000), undefined);
+  assert.equal(relayReceiveRate(samples.slice(0, 4), 3000)?.sustained, false);
+  assert.equal(relayReceiveRate(samples.map(s => ({ ...s, bytes: 0 })), 5000)?.sustained, false);
+  assert.equal(relayReceiveRate(samples.map(s => ({ ...s, bytes: Math.min(29250, s.bytes) })), 5000)?.sustained, false);
+  assert.equal(relayReceiveRate([samples[0], ...samples.slice(3)], 5000)?.sustained, false);
 });
 
 test('backlog survives repeated short relay sessions even when watchdog samples see zero', () => {

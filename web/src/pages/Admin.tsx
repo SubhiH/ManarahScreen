@@ -935,6 +935,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
             <span role="status" className={test.data.complete && test.data.kbps >= 3400 ? 'text-emerald-400' : 'text-amber-400'}>
               Relay received {(test.data.kbps / 1000).toFixed(2)} Mbps over {(test.data.ms / 1000).toFixed(1)}s.{' '}
               {!test.data.complete ? 'Test interrupted. Check the connection before going live.'
+                : test.data.kbps < 393 ? 'Below the estimated minimum for 360p. Check for competing uploads and retest before going live.'
                 : test.data.kbps < 3400 ? 'Below the full 720p target of about 3.4 Mbps.'
                 : 'Reached the full 720p target in this test.'}
             </span>

@@ -148,6 +148,8 @@ Each line is a JSON record with a UTC timestamp. Use the session ID to follow on
 
 - **Source** includes the camera frame rate, incoming video and audio bitrate, longest gap between chunks, and peak wait in the display browser.
 - **Encoder** includes FFmpeg speed, frame rate, output bitrate, and peak wait for the encoder. CPU use and free memory cover the whole server PC.
+- **Node timing** appears in `sample` and relay upload test events. `eventLoopP99Ms` and `eventLoopMaxMs` record the 99th percentile and longest timer interval since the last sample. Around 20 ms is normal with this monitor. Large spikes indicate delays in the server process, which can also delay relay reports.
+- **Relay** shows the recent acknowledged rate (`receiveKbps`) and unacknowledged bytes (`pendingBytes`). During a reconnect the queue reads zero. Check `relay.disconnected` for the previous socket's final counts. When a backlog persists, the server uses sustained receipts to select a lower bitrate in one change, budgeting 80% of the measured rate. Short or stale readings allow only a single step for backlog. Below about 0.39 Mbps even the lowest setting can fall behind.
 - **Destinations** shows each output separately. `muxKbps` comes from FFmpeg's output counter. `behindSeconds` estimates the video waiting to be sent. Platform API timings measure requests to YouTube and Facebook. Measuring actual viewer delay or buffering requires checking playback on another device.
 
 While the preview runs, `preview.sample` records its local frame rate and bitrate separately so you can check for any impact on the broadcast.

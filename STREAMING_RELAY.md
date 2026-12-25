@@ -102,7 +102,9 @@ The PC measures its own upload backlog from acknowledgements. Counting only forw
 
 ### 5. Stop and cleanup
 
-On `{"type":"stop"}`, finish queued video at playback speed, close the outputs and respond `{"type":"stopped"}` before closing. Keep reporting status while draining. ManarahScreen waits up to 15 seconds before ending platform broadcasts. If the socket disappears unexpectedly, close its outputs, release credentials and buffers, and allow an immediate reconnect. Use ping/pong to detect dead clients. Clean up child processes on every exit path. An interrupted connection can lose the buffered tail.
+On `{"type":"stop"}`, finish queued video at playback speed, close the outputs and respond `{"type":"stopped"}` before closing. Keep reporting status while draining. ManarahScreen waits up to 15 seconds before ending platform broadcasts. If the socket disappears unexpectedly, close its outputs, release credentials and buffers, and allow an immediate reconnect. Clean up child processes on every exit path. An interrupted connection can lose the buffered tail.
+
+Count incoming media or control traffic as proof of life alongside pongs. A pong can wait behind queued video. Closing a busy socket for a late pong can repeatedly interrupt the initial buffer fill. A PC dropping a sustained backlog can also reconnect to start fresh at a lower bitrate. In that case the new socket starts with `start` and the current destinations, without a `reset` on the old socket.
 
 ## Deployment and acceptance
 

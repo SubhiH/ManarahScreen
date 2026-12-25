@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import { RelayClient } from './relay';
-import { streamEvent, streamFailure } from './stream-log';
+import { startLoopMonitor, streamEvent, streamFailure } from './stream-log';
 
 /**
  * Streams the display's camera and mic to YouTube and a Facebook Page, from
@@ -107,15 +107,27 @@ const TOP_LEVEL: Record<StreamQuality, number> = { '1080p': 0, '720p': 1 };
 function levelKbps(l: Level): number {
   return Math.round((l.videoKbps + l.audioKbps) * 1.08);
 }
+function levelForBudget(level: number, budgetKbps: number) {
+  while (level < LEVELS.length - 1 && levelKbps(LEVELS[level]) > budgetKbps) level++;
+  return level;
+}
+const UPLOAD_SHARE = 0.8;
 /** Use only an explicit upload measurement here. Leave 20% for fluctuations
  * and other traffic, dividing the remaining capacity across actual targets. */
 export function planStreamStart(quality: StreamQuality, uploadMbps: number, copies: number) {
-  const budget = uploadMbps > 0 ? uploadMbps * 1000 * 0.8 : Infinity;
-  let level = TOP_LEVEL[quality];
-  while (level < LEVELS.length - 1 && copies * levelKbps(LEVELS[level]) > budget) level++;
+  const budget = uploadMbps > 0 ? uploadMbps * 1000 * UPLOAD_SHARE : Infinity;
+  const level = levelForBudget(TOP_LEVEL[quality], budget / copies);
   const { height, videoKbps } = LEVELS[level];
   const totalKbps = levelKbps(LEVELS[level]) * copies;
   return { level, copies, height, videoKbps, totalKbps, overBudget: totalKbps > budget };
+}
+
+/** A sustained relay backlog costs a fresh connection and buffer refill.
+ * Use the single-upload budget once, without changing the next broadcast. */
+export function relayBacklogLevel(current: number, receiveKbps?: number) {
+  const next = Math.min(current + 1, LEVELS.length - 1);
+  if (!receiveKbps || receiveKbps < 0 || !Number.isFinite(receiveKbps)) return next;
+  return levelForBudget(next, receiveKbps * UPLOAD_SHARE);
 }
 
 /** A platform this many seconds behind (video waiting to upload) gets a lower quality. */
@@ -265,6 +277,7 @@ export class Streamer {
   private pushers = new Map<DestinationId, Pusher>();
   private lastChunkAt = 0;
   private sampledAt = 0;
+  private loopMonitor?: ReturnType<typeof startLoopMonitor>;
   private cpu = { idle: 0, total: 0 };
   private hostCpuPct?: number;
   /** Why the last encoder stopped, kept after it's gone so Admin can say what's wrong. */
@@ -336,6 +349,7 @@ export class Streamer {
     this.lastEncoderError = undefined;
     this.lastChunkAt = 0;
     this.sampledAt = Date.now();
+    this.loopMonitor = startLoopMonitor();
     this.cpu = cpuTotals();
     this.watchdog = setInterval(() => {
       this.checkSource();
@@ -565,6 +579,7 @@ export class Streamer {
     this.hostCpuPct = total > 0 ? Math.round(100 * (1 - (cpu.idle - this.cpu.idle) / total)) : undefined;
     streamEvent('sample', {
       ms,
+      ...this.loopMonitor?.sample(),
       relay: status.relay,
       hostCpuPct: this.hostCpuPct,
       freeMB: Math.round(os.freemem() / 1048576),
@@ -663,26 +678,35 @@ export class Streamer {
       if (!this.newRecordingWanted && (repeatedLoss || sustained)) {
         const behindSeconds = Math.round(this.relayBehind);
         const cause = repeatedLoss ? 'repeated_disconnects' : 'backlog';
+        const receiveKbps = repeatedLoss ? undefined : this.relay.sustainedReceiveKbps;
+        // Give a recovering connection time to drain the queue.
+        if (receiveKbps && made && receiveKbps * 1000 / 8 > made && this.relayBehind < FLOOR_BACKLOG_S) return;
+        const pressure = { relay: true, cause, behindSeconds, receiveKbps };
         if (this.level < LEVELS.length - 1) {
           this.sample();
-          // Two uploads each lost over half their data. Skip one intermediate
-          // rung, but never carry the reduction into a later broadcast.
-          this.level = Math.min(this.level + (repeatedLoss ? 2 : 1), LEVELS.length - 1);
+          this.level = repeatedLoss
+            ? Math.min(this.level + 2, LEVELS.length - 1)
+            : relayBacklogLevel(this.level, receiveKbps);
           const q = LEVELS[this.level];
           this.newRecordingWanted = 'lowering the quality to fit the relay upload';
-          streamEvent('quality.reduced', { relay: true, cause, behindSeconds, height: q.height, targetKbps: q.videoKbps });
+          streamEvent('quality.reduced', { ...pressure, height: q.height, targetKbps: q.videoKbps });
           const reason = repeatedLoss ? 'relay repeatedly disconnected with video queued' : `relay upload ${behindSeconds}s behind`;
           this.log(`${reason} — lowering to ${q.height}p at ${q.videoKbps} kbps`);
+          if (receiveKbps && receiveKbps < levelKbps(q)) {
+            this.floorWarned = true;
+            streamEvent('quality.floor', { ...pressure, minimumKbps: levelKbps(q) });
+            this.log(`relay received ${receiveKbps} kbps, below the lowest quality's estimated ${levelKbps(q)} kbps`);
+          }
           this.relay.recovery.reset();
           this.relayBehindSince = undefined;
           // After a disconnect the old queue is already gone. Keep the new socket.
           if (sustained) this.relay.discardBacklog();
         } else if (this.relayBehind >= FLOOR_BACKLOG_S) {
-          streamEvent('relay.backlog', { behindSeconds });
+          streamEvent('relay.backlog', pressure);
           this.relay.discardBacklog();
         } else if (!this.floorWarned) {
           this.floorWarned = true;
-          streamEvent('quality.floor', { relay: true, cause, behindSeconds });
+          streamEvent('quality.floor', pressure);
           this.log('relay upload cannot keep up even at the lowest quality');
         }
       }
@@ -1052,6 +1076,8 @@ export class Streamer {
 
   private stopAll() {
     this.on = false;
+    this.loopMonitor?.stop();
+    this.loopMonitor = undefined;
     const drain = this.relay?.stop();
     this.relay = undefined;
     this.lease = null;

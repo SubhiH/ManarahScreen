@@ -27,6 +27,25 @@ const states = ['connecting', 'live', 'retrying', 'error'] as const;
 type Output = { state: typeof states[number]; liveSince?: number; sendKbps?: number; behind?: number };
 type Target = { id: DestinationId; url: string };
 
+type Receipt = { at: number; bytes: number };
+
+/** Reports are cumulative within one socket. A brief reading is useful for
+ * diagnostics, but only trust sustained progress for a multi-level change. */
+export function relayReceiveRate(samples: readonly Receipt[], now: number) {
+  const first = samples[0];
+  const last = samples.at(-1);
+  if (!last || now - last.at > 2500 || last.at - first.at < 2000) return;
+  const span = last.at - first.at;
+  const kbps = Math.round((last.bytes - first.bytes) * 8 / span);
+  let advances = 0;
+  for (let i = 1; i < samples.length; i++) {
+    // A long gap followed by a burst of queued status messages is unreliable.
+    if (samples[i].at - samples[i - 1].at > 2500) return { kbps, sustained: false };
+    if (samples[i].bytes > samples[i - 1].bytes) advances++;
+  }
+  return { kbps, sustained: span >= 4000 && advances >= 3 && kbps > 0 };
+}
+
 export async function testRelayConnection(config: Config) {
   const probe = new RelayClient(config);
   try {
@@ -81,7 +100,7 @@ export class RelayClient {
   private received = 0;
   private lastProgress = 0;
   private firstMediaAt = 0;
-  private rateSamples: { at: number; bytes: number }[] = [];
+  private rateSamples: Receipt[] = [];
   private disconnects = 0;
   private lastDisconnect = 0;
   private closeCause?: 'backlog' | 'unacknowledged' | 'queue_limit' | 'status_timeout' | 'protocol' | 'transport';
@@ -282,16 +301,18 @@ export class RelayClient {
   get pendingBytes() { return this.ready ? this.sent - this.received : 0; }
   get connected() { return this.ready; }
 
+  get sustainedReceiveKbps() {
+    const rate = this.ready && relayReceiveRate(this.rateSamples, Date.now());
+    return rate && rate.sustained ? rate.kbps : undefined;
+  }
+
   stats() {
-    const first = this.rateSamples[0];
-    const last = this.rateSamples.at(-1);
     const now = Date.now();
     return {
       connected: this.ready, pendingBytes: this.pendingBytes, disconnects: this.disconnects,
       recentlyDropped: this.disconnects > 0 && now - this.lastDisconnect < 30_000,
       mediaSeconds: this.ready && this.firstMediaAt ? Math.floor((now - this.firstMediaAt) / 1000) : 0,
-      receiveKbps: this.ready && last && last.at - first.at >= 2000
-        ? Math.round((last.bytes - first.bytes) * 8 / (last.at - first.at)) : undefined,
+      receiveKbps: this.ready ? relayReceiveRate(this.rateSamples, now)?.kbps : undefined,
     };
   }
 

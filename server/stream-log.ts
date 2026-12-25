@@ -1,5 +1,6 @@
 import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
 
 const DAY_MS = 86_400_000;
@@ -15,6 +16,25 @@ let dropped = 0;
 let currentFile = '';
 let written = 0;
 let problem: string | undefined;
+
+/** One histogram per active stream or upload test, reset at each log sample.
+ * These are raw timer intervals in ms, including the 20 ms sampling interval. */
+export function startLoopMonitor() {
+  const delay = monitorEventLoopDelay({ resolution: 20 });
+  delay.enable();
+  return {
+    sample() {
+      if (!delay.count) return;
+      const timing = {
+        eventLoopP99Ms: Math.round(delay.percentile(99) / 1e6),
+        eventLoopMaxMs: Math.round(delay.max / 1e6),
+      };
+      delay.reset();
+      return timing;
+    },
+    stop() { delay.disable(); },
+  };
+}
 
 function filename(ms: number) {
   return 'stream-' + new Date(ms).toISOString().slice(0, 10) + '.log';

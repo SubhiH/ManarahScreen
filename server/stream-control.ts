@@ -12,7 +12,7 @@ import {
 import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
 import { RelayClient, RelayError } from './relay';
 import { currentRelay, requireRelay } from './relay-settings';
-import { streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
+import { startLoopMonitor, streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
 import {
   youtubeEndBroadcast,
@@ -51,12 +51,17 @@ let uploadTest: RelayClient | undefined;
 export async function testRelayUpload() {
   if (streamer.isOn() || draining || uploadTest) throw new RelayError('Wait for streaming or the current upload test to finish.');
   const client = new RelayClient(requireRelay());
+  const loop = startLoopMonitor();
   uploadTest = client;
   try {
     const result = await client.testUpload();
-    streamEvent('relay.upload_test', result);
+    streamEvent('relay.upload_test', { ...result, ...loop.sample() });
     return result;
+  } catch (error) {
+    streamEvent('relay.upload_test_failed', { reason: streamFailure(error), ...loop.sample() });
+    throw error;
   } finally {
+    loop.stop();
     if (uploadTest === client) uploadTest = undefined;
   }
 }
