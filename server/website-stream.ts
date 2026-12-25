@@ -274,7 +274,7 @@ async function act(
     }
     // An empty title keeps the current title and second line, as a schedule slot does.
     if (title) saveSettings({ streamTitle: title, streamSubtitle: subtitle });
-    goLive('website');
+    await goLive('website');
     const o = streamOverview();
     const names = o.destinations.filter((d) => d.state !== 'error').map((d) => d.label);
     return {
@@ -310,6 +310,7 @@ function stateMessage(): string {
     DateTime.fromMillis(ms, { zone: s.timezone }).toFormat(withDay ? 'ccc d LLL, h:mm a' : 'h:mm a');
   const parts: string[] = [];
   if (o.on) {
+    if (o.relay) parts.push(o.relay.connected ? 'Via relay' : 'Connecting to relay');
     if (!o.displayOpen) parts.push("The display page isn't open on the display PC");
     else if (!o.receiving) parts.push('Waiting for video from the display');
     for (const d of o.destinations) {
@@ -323,7 +324,7 @@ function stateMessage(): string {
     }
     if (o.schedule.current) parts.push(`scheduled until ${when(o.schedule.current.end, false)}`);
   } else {
-    parts.push('Not live');
+    parts.push(o.draining ? 'Relay finishing buffered video' : 'Not live');
     if (o.schedule.next) {
       const t = o.schedule.next.title;
       parts.push(`next scheduled ${when(o.schedule.next.start, true)}${t ? ` (“${t}”)` : ''}`);

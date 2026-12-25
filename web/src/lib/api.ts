@@ -55,6 +55,7 @@ export const api = {
         masjidalPassword: string;
         adminConfigured: boolean;
         streamOn: boolean;
+        streamMode: 'direct' | 'relay';
         streamQuality: '720p' | '1080p';
         streamUploadMbps: number;
         streamYoutubeEnabled: boolean;
@@ -149,7 +150,7 @@ export const api = {
       liveModeSource: 'manual' | 'schedule' | 'smart';
     }>('/api/admin/smart-switch'),
   adminStream: () => j<StreamStatus>('/api/admin/stream'),
-  adminCheckStreamConnection: (platform: 'youtube' | 'facebook') =>
+  adminCheckStreamConnection: (platform: 'youtube' | 'facebook' | 'relay') =>
     j<{ message: string; checkedAt: number }>(`/api/admin/stream/check/${platform}`, { method: 'POST' }),
   /** Asking keeps the display PC sending preview pictures for a few seconds. */
   adminStreamPreview: () =>

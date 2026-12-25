@@ -774,6 +774,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
       <YoutubeCard s={s} save={save} st={st} />
       <FacebookCard s={s} save={save} st={st} />
       <WebsiteRequestsCard s={s} save={save} />
+      <StreamRoute s={s} st={st} />
 
       <CollapsibleCard
         title="Quality"
@@ -781,7 +782,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
       >
         <Field
           label="Maximum resolution"
-          hint="At full quality each platform needs about 3.5 Mbps for 720p or 5 Mbps for 1080p. If video falls behind, quality can drop during the stream."
+          hint="At full quality each upload needs about 3.5 Mbps for 720p or 5 Mbps for 1080p. If video falls behind, quality can drop during the stream."
         >
           <div className="flex gap-2">
             {(['720p', '1080p'] as const).map((q) => (
@@ -808,6 +809,56 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
   );
 }
 
+function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
+  const qc = useQueryClient();
+  const update = useMutation({
+    mutationFn: (streamMode: SettingsState['streamMode']) => api.adminPutSettings({ streamMode }),
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: ['admin-settings'] }),
+      qc.invalidateQueries({ queryKey: ['admin-stream'] }),
+    ]),
+  });
+  const probe = useConnectionTest('relay');
+  const locked = !st || st.on || st.draining || update.isPending;
+  return (
+    <CollapsibleCard title="Upload route" summary={s.streamMode === 'relay' ? 'Relay · one upload' : 'Direct · one upload per platform'}>
+      <Field label="Send video from this PC" hint="Applies to manual, website and scheduled streams. Stop streaming before changing routes.">
+        <div className="flex gap-2">
+          {(['direct', 'relay'] as const).map(mode => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={mode === s.streamMode}
+              disabled={locked || (mode === 'relay' && !st?.relayConfigured)}
+              onClick={() => update.mutate(mode)}
+              className={mode === s.streamMode ? btnPrimary : btnSecondary}
+            >
+              {mode === 'direct' ? 'Direct' : 'Relay'}
+            </button>
+          ))}
+        </div>
+      </Field>
+      <p className="text-sm text-theme-text-dim">
+        Direct sends one copy to each platform. Relay sends one copy to the MIC relay, which buffers about 8 seconds
+        and forwards it to both platforms. If the relay fails, Direct stays off.
+      </p>
+      {st && !st.relayConfigured && (
+        <p className="text-sm text-theme-text-dim">To enable Relay, set STREAM_RELAY_URL and STREAM_RELAY_KEY in the display PC’s .env file and restart ManarahScreen.</p>
+      )}
+      {st?.relayConfigured && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <button type="button" className={btnSecondary} disabled={locked || probe.isPending} onClick={() => probe.mutate()}>
+            {probe.isPending ? 'Checking…' : 'Check relay'}
+          </button>
+          {probe.data && <span className="text-emerald-400">{probe.data.message}</span>}
+          {probe.error && <span role="alert" className="text-red-400">{probe.error.message}</span>}
+        </div>
+      )}
+      {update.error && <span role="alert" className="text-sm text-red-400">{update.error.message}</span>}
+    </CollapsibleCard>
+  );
+}
+
 function UploadSpeed({ saved }: { saved: number }) {
   const [value, setValue] = useState(saved ? String(saved) : '');
   const qc = useQueryClient();
@@ -822,7 +873,7 @@ function UploadSpeed({ saved }: { saved: number }) {
     <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); update.mutate(); }}>
       <Field
         label="Measured upload speed (Mbps)"
-        hint="Use the display PC’s upload test with streaming stopped. The next stream shares up to 80% of that speed across destinations when possible. Clear and save to start at full quality."
+        hint="Use the display PC’s upload test with streaming stopped. The next stream shares up to 80% of that speed across uploads when possible. Clear and save to start at full quality."
       >
         <input
           className={cn(inputCls, 'max-w-48')}
@@ -880,6 +931,7 @@ function GoLivePanel({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   });
 
   const on = st?.on ?? s.streamOn;
+  const missingRelay = s.streamMode === 'relay' && !st?.relayConfigured;
   const ready =
     (s.streamYoutubeEnabled && (!!st?.youtube.connected || !!s.streamYoutubeKey)) ||
     (s.streamFacebookEnabled && (!!st?.facebook.connected || !!s.streamFacebookKey));
@@ -900,12 +952,13 @@ function GoLivePanel({ s, st }: { s: SettingsState; st?: StreamStatus }) {
         <button
           type="button"
           onClick={() => startM.mutate()}
-          disabled={startM.isPending || !ready}
+          disabled={startM.isPending || !ready || missingRelay || st?.draining}
           className="w-full rounded-md bg-theme-accent px-5 py-3 text-base font-semibold text-theme-accent-contrast hover:brightness-110 disabled:opacity-40"
         >
-          {startM.isPending ? 'Starting…' : '● Go live'}
+          {st?.draining ? 'Finishing buffered video…' : startM.isPending ? 'Starting…' : '● Go live'}
         </button>
       )}
+      {!on && missingRelay && <span role="alert" className="text-sm text-amber-400">Relay unavailable. Configure it or select Direct under Upload route.</span>}
       {!ready && !on && (
         <span className="text-sm text-theme-text-dim">
           Connect YouTube or the Facebook Page (or add a stream key) under Setup first.
@@ -938,7 +991,7 @@ function GoLivePanel({ s, st }: { s: SettingsState; st?: StreamStatus }) {
 
 const PRIVACY_TEXT = { public: 'Public', unlisted: 'Unlisted', private: 'Private' } as const;
 
-function useConnectionTest(platform: 'youtube' | 'facebook', connectedAt?: number) {
+function useConnectionTest(platform: 'youtube' | 'facebook' | 'relay', connectedAt?: number) {
   const qc = useQueryClient();
   const test = useMutation({
     mutationFn: () => api.adminCheckStreamConnection(platform),
@@ -1030,6 +1083,7 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
           />
         )}
       </div>
+      <StatusRow label="Upload route" tone="off" text={s.streamMode === 'relay' ? 'Relay · one upload' : 'Direct · one upload per platform'} />
       <StartEstimate plan={st.nextStart} />
       {(yt.connected || fb.connected) && (
         <div className="flex flex-wrap items-center gap-2">
@@ -1062,6 +1116,8 @@ function LiveChecks({ st }: { st: StreamStatus }) {
       )}
       {st.receiving && st.sourceError && <span className="text-xs text-amber-400">{st.sourceError}</span>}
       {st.receiving && <SoundCheck st={st} />}
+      {st.relay && <StatusRow label="Relay" tone={st.relay.connected ? 'ok' : 'wait'}
+        text={st.relay.connected ? 'Connected · 8s target buffer' : 'Connecting to the relay…'} />}
       {st.receiving && <UploadCheck st={st} />}
       {st.destinations.map((d) => {
         const c = lagging(destinationCheck(d, st), d);
@@ -1142,8 +1198,8 @@ function UploadCheck({ st }: { st: StreamStatus }) {
   if (!q) return null;
   const live = st.destinations.filter((d) => d.state === 'live');
   if (!live.length) return null;
-  const behind = Math.max(0, ...live.map((d) => d.behind ?? 0));
-  const what = `${q.height}p, ${fmtMbps(q.videoKbps)}${live.length > 1 ? ' to each platform' : ''}`;
+  const behind = st.relay?.behind ?? Math.max(0, ...live.map((d) => d.behind ?? 0));
+  const what = `${q.height}p, ${fmtMbps(q.videoKbps)}${st.relay ? ' to relay' : live.length > 1 ? ' to each platform' : ''}`;
   if (q.changing) {
     return (
       <StatusRow

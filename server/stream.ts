@@ -1,11 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import { RelayClient } from './relay';
 import { streamEvent, streamFailure } from './stream-log';
 
 /**
  * Streams the display's camera and mic to YouTube and a Facebook Page, from
- * the display PC itself — no cloud relay.
+ * the display PC directly or via one secure WebSocket to the MIC relay.
  *
  * The camera (NDI) and the mic only exist inside Chrome on the display, so the
  * display page records them (MediaRecorder, WebM) and POSTs the recording to
@@ -19,7 +20,7 @@ import { streamEvent, streamFailure } from './stream-log';
  * process that only copies it out. If one platform drops, only its pusher
  * restarts — the other keeps streaming.
  *
- * Each platform gets its own copy, so the upload here must carry all of them.
+ * In Direct mode the PC uploads each copy. In Relay mode the remote host does the fan-out.
  * Adapt only during this stream. A blocked destination can't measure link capacity.
  *
  * Only a display opened on this PC itself (localhost) is accepted as the
@@ -82,6 +83,7 @@ export type StreamStatus = {
    * `floor`: already the lowest.
    */
   quality?: { height: number; videoKbps: number; reduced: boolean; changing: boolean; floor: boolean };
+  relay?: { connected: boolean; behind: number; pendingBytes: number };
   destinations: DestinationStatus[];
   ffmpeg: string;
 };
@@ -250,6 +252,9 @@ function cpuTotals() {
 
 export class Streamer {
   private on = false;
+  private relay?: RelayClient;
+  private relayBehind = 0;
+  private relayBehindSince?: number;
   /** Best quality step for this stream (the chosen quality) and the one in use. */
   private topLevel = TOP_LEVEL['720p'];
   private level = TOP_LEVEL['720p'];
@@ -316,9 +321,12 @@ export class Streamer {
       : `FFmpeg could not start: ${err.message}`;
   }
 
-  start(quality: StreamQuality, plan = planStreamStart(quality, 0, 1)) {
+  start(quality: StreamQuality, plan = planStreamStart(quality, 0, 1), relay?: RelayClient) {
     this.stopAll();
     this.on = true;
+    this.relay = relay;
+    this.relayBehind = 0;
+    this.relayBehindSince = undefined;
     this.hostCpuPct = undefined;
     this.topLevel = TOP_LEVEL[quality];
     this.level = plan.level;
@@ -334,14 +342,15 @@ export class Streamer {
       this.checkUpload();
       if (Date.now() - this.sampledAt >= SAMPLE_MS) this.sample();
     }, 2_000);
-    this.log(`on at ${plan.height}p, ${plan.videoKbps} kbps per destination`);
+    this.log(`on at ${plan.height}p, ${plan.videoKbps} kbps ${relay ? 'to relay' : 'per destination'}`);
   }
 
   stop() {
     if (!this.on) return;
     this.sample();
-    this.stopAll();
+    const drain = this.stopAll();
     this.log('off');
+    return drain;
   }
 
   /** Where to send one platform's copy. Replaces any earlier address for it. */
@@ -360,6 +369,7 @@ export class Streamer {
       message: this.run ? undefined : 'Waiting for video from the display…',
       watchUrl,
     };
+    this.updateRelay();
     this.log(`${dest.label}: ready`);
     streamEvent('destination.ready', { platform: dest.id });
   }
@@ -373,6 +383,7 @@ export class Streamer {
     p.retryTimer = null;
     p.dest = null;
     p.status = { id, label, state, message };
+    this.updateRelay();
     streamEvent('destination.' + state, { platform: id, reason: state === 'error' ? streamFailure(message) : undefined });
     if (state === 'error') this.log(`${label}: ${message}`);
   }
@@ -463,6 +474,7 @@ export class Streamer {
     // FFmpeg's average speed includes probing the input during startup.
     const run = this.run;
     if (run && Date.now() - run.startedAt >= 12_000 && parseFloat(run.speed ?? '') < 0.95) return true;
+    if (this.relay && (!this.relay.connected || this.relayBehind >= SATURATED_S)) return true;
     if ((this.hostCpuPct ?? 0) >= 85 || this.newRecordingWanted) return true;
     return [...this.pushers.values()].some((p) => (p.behind ?? 0) >= SATURATED_S || p.status.state === 'retrying');
   }
@@ -501,15 +513,18 @@ export class Streamer {
             floor: this.level === LEVELS.length - 1,
           }
         : undefined,
-      destinations: [...this.pushers.values()].map((p) => ({
-        ...p.status,
-        ...(p.proc && p.status.state === 'live'
-          ? {
-              behind: p.behind !== undefined ? Math.round(p.behind) : undefined,
-              sendKbps: p.sendKbps,
-            }
-          : {}),
-      })),
+      relay: this.relay && {
+        connected: this.relay.connected, behind: Math.round(this.relayBehind), pendingBytes: this.relay.pendingBytes,
+      },
+      destinations: [...this.pushers.values()].map((p) => {
+        if (this.relay && p.dest && receiving) return this.relay.destination(p.status);
+        if (!p.proc || p.status.state !== 'live') return { ...p.status };
+        return {
+          ...p.status,
+          behind: p.behind !== undefined ? Math.round(p.behind) : undefined,
+          sendKbps: p.sendKbps,
+        };
+      }),
       ffmpeg: this.ffmpeg,
     };
   }
@@ -525,7 +540,9 @@ export class Streamer {
     const cpu = cpuTotals();
     const total = cpu.total - this.cpu.total;
     const status = this.status();
-    const destinations = [...this.pushers.values()].map((p) => {
+    const destinations = this.relay ? status.destinations.map(d => ({
+      platform: d.id, state: d.state, muxKbps: d.sendKbps, behindSeconds: d.behind,
+    })) : [...this.pushers.values()].map((p) => {
       const span = now - p.sampledAt;
       const output = p.proc && p.muxedBytes !== undefined && span > 0
         ? Math.round(8 * (p.muxedBytes - p.sampledBytes) / span) : undefined;
@@ -545,6 +562,7 @@ export class Streamer {
     this.hostCpuPct = total > 0 ? Math.round(100 * (1 - (cpu.idle - this.cpu.idle) / total)) : undefined;
     streamEvent('sample', {
       ms,
+      relay: status.relay,
       hostCpuPct: this.hostCpuPct,
       freeMB: Math.round(os.freemem() / 1048576),
       receiving: status.receiving,
@@ -565,6 +583,11 @@ export class Streamer {
     }
     this.sampledAt = now;
     this.cpu = cpu;
+  }
+
+  private updateRelay() {
+    this.relay?.updateTargets([...this.pushers.values()].flatMap(({ dest }) =>
+      dest ? [{ id: dest.id, url: ingestUrl(dest.url, dest.key) }] : []));
   }
 
   private pusherFor(id: DestinationId, label: string): Pusher {
@@ -626,6 +649,29 @@ export class Streamer {
     trimSamples(run.samples, now);
     const made = rateOf(run.samples.map((x) => ({ at: x.at, n: x.bytes })));
     const nominal = (levelKbps(LEVELS[this.level]) * 1000) / 8;
+    if (this.relay) {
+      // Only bytes not yet received by the relay count. Its intentional buffer
+      // and a single platform's output backlog must not reduce both streams.
+      this.relayBehind = this.relay.pendingBytes / Math.max(made ?? nominal, nominal / 4);
+      if (this.relayBehind < SATURATED_S) this.relayBehindSince = undefined;
+      else this.relayBehindSince ??= now;
+      if (!this.newRecordingWanted && this.relayBehind >= BEHIND_LIMIT_S &&
+          now - (this.relayBehindSince ?? now) >= SUSTAINED_MS) {
+        const behindSeconds = Math.round(this.relayBehind);
+        if (this.level < LEVELS.length - 1) {
+          this.sample();
+          const q = LEVELS[++this.level];
+          this.newRecordingWanted = 'lowering the quality to fit the relay upload';
+          streamEvent('quality.reduced', { relay: true, behindSeconds, height: q.height, targetKbps: q.videoKbps });
+          this.log(`relay upload ${behindSeconds}s behind — lowering to ${q.height}p at ${q.videoKbps} kbps`);
+          this.relay.discardBacklog();
+        } else if (this.relayBehind >= FLOOR_BACKLOG_S) {
+          streamEvent('relay.backlog', { behindSeconds });
+          this.relay.discardBacklog();
+        }
+      }
+      return;
+    }
     const live: Pusher[] = [];
     for (const p of this.pushers.values()) {
       if (!p.proc || !p.dest) continue;
@@ -715,6 +761,7 @@ export class Streamer {
   private startEncoder(session: string, silentAudio: boolean) {
     if (this.run) this.sample();
     this.stopEncoder();
+    this.relay?.newRecording();
     this.newRecordingWanted = undefined;
     // A new recording starts its timestamps from zero, so the pushers
     // reconnect with it rather than splice it onto the old one.
@@ -789,7 +836,8 @@ export class Streamer {
       this.lastEncoderError = undefined;
       if (!run.outBytes) streamEvent('encoder.first_output', { ms: Date.now() - run.startedAt });
       run.outBytes += buf.length;
-      for (const p of this.pushers.values()) this.feedPusher(p, buf);
+      if (this.relay) this.relay.write(buf);
+      else for (const p of this.pushers.values()) this.feedPusher(p, buf);
     });
     readLines(encoder.stderr, (line) => {
       // -progress reports are key=value lines; anything else is FFmpeg complaining.
@@ -988,6 +1036,8 @@ export class Streamer {
 
   private stopAll() {
     this.on = false;
+    const drain = this.relay?.stop();
+    this.relay = undefined;
     this.lease = null;
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = null;
@@ -999,6 +1049,7 @@ export class Streamer {
     this.pushers.clear();
     this.sourceError = undefined;
     this.lastEncoderError = undefined;
+    return drain;
   }
 }
 

@@ -149,6 +149,9 @@ export type StreamDestinationStatus = {
 export type StreamStatus = {
   on: boolean;
   logProblem?: string;
+  draining: boolean;
+  relayConfigured: boolean;
+  relay?: { connected: boolean; behind: number; pendingBytes: number };
   nextStart?: { copies: number; height: number; videoKbps: number; totalKbps: number; overBudget: boolean };
   receiving: boolean;
   lastChunkAgo: number | null;

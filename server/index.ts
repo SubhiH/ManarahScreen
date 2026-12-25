@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { relayConfig, RelayError, testRelayConnection } from './relay';
 import express, { Request, Response } from 'express';
 import cookieParser from 'cookie-parser';
 import path from 'node:path';
@@ -53,6 +54,7 @@ import {
   startStreamControl,
   stopStream,
   streamer,
+  relayDraining,
   streamOverview,
   tickStreamSchedule,
 } from './stream-control';
@@ -87,6 +89,7 @@ app.get('/api/settings/public', (_req, res) => {
     masjidalEmail,
     masjidalPassword,
     adminPinHash,
+    streamMode,
     streamUploadMbps,
     streamYoutubeKey,
     streamFacebookKey,
@@ -646,6 +649,20 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     }
     body[key] = v;
   }
+  if (body.streamMode !== undefined) {
+    if (body.streamMode !== 'direct' && body.streamMode !== 'relay') {
+      res.status(400).json({ error: 'streamMode must be direct or relay' });
+      return;
+    }
+    if (body.streamMode !== getSettings().streamMode && (streamer.isOn() || relayDraining())) {
+      res.status(409).json({ error: 'Stop streaming before changing the upload route.' });
+      return;
+    }
+    if (body.streamMode === 'relay' && !relayConfig()) {
+      res.status(400).json({ error: 'Configure the relay URL and key on the display PC first.' });
+      return;
+    }
+  }
   if (body.streamQuality !== undefined && !['720p', '1080p'].includes(body.streamQuality)) {
     res.status(400).json({ error: 'streamQuality must be 720p or 1080p' });
     return;
@@ -828,17 +845,18 @@ app.get('/api/admin/stream/logs', requireAdmin, async (_req, res) => {
 
 app.post('/api/admin/stream/check/:platform', requireAdmin, async (req, res) => {
   const { platform } = req.params;
-  if (platform !== 'youtube' && platform !== 'facebook') {
+  if (platform !== 'youtube' && platform !== 'facebook' && platform !== 'relay') {
     res.status(400).json({ error: 'Unknown streaming platform.' });
     return;
   }
   const started = Date.now();
   try {
-    const message = await (platform === 'youtube' ? testYoutubeConnection() : testFacebookConnection());
+    const tests = { relay: testRelayConnection, youtube: testYoutubeConnection, facebook: testFacebookConnection };
+    const message = await tests[platform]();
     streamEvent('account.check', { platform, durationMs: Date.now() - started, ok: true });
     res.json({ message, checkedAt: Date.now() });
   } catch (error) {
-    const known = error instanceof YoutubeError || error instanceof FacebookError;
+    const known = error instanceof YoutubeError || error instanceof FacebookError || error instanceof RelayError;
     streamEvent('account.check', { platform, durationMs: Date.now() - started, ok: false, reason: streamFailure(error) });
     res.status(known ? 400 : 500).json({ error: known ? error.message : 'Could not check the connection. Try again.' });
   }
@@ -860,9 +878,9 @@ app.get('/api/admin/stream/preview.jpg', requireAdmin, (req, res) => {
   if (cancel) res.once('close', cancel);
 });
 
-app.post('/api/admin/stream/start', requireAdmin, (_req, res) => {
+app.post('/api/admin/stream/start', requireAdmin, async (_req, res) => {
   try {
-    goLive('admin');
+    await goLive('admin');
   } catch (error) {
     res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
     return;

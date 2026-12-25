@@ -10,6 +10,7 @@ import {
   type FacebookHealth,
 } from './facebook';
 import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
+import { RelayClient, relayConfig, requireRelay } from './relay';
 import { streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
 import {
@@ -43,6 +44,10 @@ const HEALTH_MS = 20_000;
 
 /** Bumped by every Go live / Stop, so a slow YouTube answer for an old stream is dropped. */
 let generation = 0;
+let draining = false;
+export function relayDraining() {
+  return draining;
+}
 let broadcastId: string | null = null;
 let youtubeNote: string | undefined;
 let facebookLiveId: string | null = null;
@@ -74,6 +79,8 @@ let facebookBusy = false;
 
 export type StreamOverview = StreamStatus & {
   logProblem?: string;
+  relayConfigured: boolean;
+  draining: boolean;
   nextStart: ReturnType<typeof planStreamStart>;
   title: string;
   subtitle: string;
@@ -95,13 +102,16 @@ function streamTargets(s: SettingsShape) {
   const youtubeApi = s.streamYoutubeEnabled && yt.connected;
   const youtubeKey = s.streamYoutubeEnabled && !!s.streamYoutubeKey.trim();
   const copies = Number(youtubeApi || youtubeKey) + Number(facebookApi || facebookKey);
-  const plan = planStreamStart(s.streamQuality, s.streamUploadMbps, copies);
+  const plan = planStreamStart(s.streamQuality, s.streamUploadMbps, s.streamMode === 'relay' ? Math.min(copies, 1) : copies);
   return { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan };
 }
 
 /** Throws with a message for the admin when there is nowhere to stream to. */
-export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
+export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
   const s = getSettings();
+  if (draining) throw new Error('The relay is finishing the previous stream. Try again in a few seconds.');
+  if (streamer.isOn() && streamer.status().relay) throw new Error('Stop the current relay stream first.');
+  const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay()) : undefined;
   const { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan } = streamTargets(s);
   if (!facebookApi && !facebookKey && !youtubeApi && !youtubeKey) {
     streamEvent('stream.rejected', { from, youtubeAuthProblem: !!yt.problem, facebookAuthProblem: !!fb.problem });
@@ -119,13 +129,32 @@ export function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
   facebookNote = undefined;
   streamEvent('stream.start', {
     from,
+    mode: s.streamMode,
     quality: s.streamQuality,
     uploadMbps: s.streamUploadMbps || undefined,
     plan,
     youtube: youtubeApi ? 'account' : youtubeKey ? 'key' : s.streamYoutubeEnabled ? 'unavailable' : 'off',
     facebook: facebookApi ? 'page' : facebookKey ? 'key' : s.streamFacebookEnabled ? 'unavailable' : 'off',
   });
-  streamer.start(s.streamQuality, plan);
+  streamer.start(s.streamQuality, plan, relay);
+  if (relay) {
+    // Check the actual socket before creating either platform broadcast.
+    try {
+      await relay.connect();
+    } catch {
+      if (gen !== generation) throw new Error('Relay start cancelled.');
+      streamer.stop();
+      saveSettings({ streamOn: false });
+      streamEvent('relay.start_failed', { from });
+      streamEvent('stream.stop', { from: 'relay_failed' });
+      throw new Error('Relay unavailable. Check the relay connection under Setup or select Direct.');
+    }
+    if (gen !== generation) throw new Error('Relay start cancelled.');
+    // A scheduled slot or Admin can change the title during the handshake.
+    const current = getSettings();
+    s.streamTitle = current.streamTitle;
+    s.streamSubtitle = current.streamSubtitle;
+  }
   saveSettings({ streamOn: true });
   console.log(`[stream] go live (${from}): "${s.streamTitle}"`);
 
@@ -218,9 +247,15 @@ function facebookDescription(title: string, subtitle: string): string {
 export function stopStream(from: 'admin' | 'schedule' | 'website') {
   generation++;
   const wasOn = streamer.isOn();
-  streamer.stop();
+  const drain = streamer.stop();
   saveSettings({ streamOn: false });
-  endBroadcast();
+  if (drain) {
+    draining = true;
+    void drain.then(() => {
+      endBroadcast();
+      draining = false;
+    });
+  } else if (!draining) endBroadcast();
   if (wasOn) streamEvent('stream.stop', { from });
   if (wasOn) console.log(`[stream] stopped (${from})`);
 }
@@ -378,6 +413,8 @@ export function streamOverview(): StreamOverview {
   return {
     ...status,
     logProblem: streamLogProblem(),
+    relayConfigured: !!relayConfig(),
+    draining,
     nextStart: plan,
     title: s.streamTitle,
     subtitle: s.streamSubtitle,
@@ -457,13 +494,11 @@ export function tickStreamSchedule() {
     return;
   }
   saveSettings({ streamTitle: title, streamSubtitle: subtitle });
-  try {
-    goLive('schedule');
-    scheduleNote = undefined;
-  } catch (e) {
+  scheduleNote = undefined;
+  void goLive('schedule').catch((e) => {
     scheduleNote = `The ${when} slot couldn't start: ${e instanceof Error ? e.message : e}`;
     console.warn(`[stream-schedule] ${scheduleNote}`);
-  }
+  });
 }
 
 let timer: NodeJS.Timeout | null = null;
@@ -473,12 +508,10 @@ export function startStreamControl() {
   if (timer) return;
   if (!cacheRead<string>(APPLIED_KEY)) rebaselineStreamSchedule();
   if (getSettings().streamOn) {
-    try {
-      goLive('resume');
-    } catch (e) {
+    void goLive('resume').catch((e) => {
       console.error('[stream] could not resume', e);
-      saveSettings({ streamOn: false });
-    }
+      if (!streamer.isOn()) saveSettings({ streamOn: false });
+    });
   } else {
     youtubeEndLeftover().catch(() => {});
     facebookEndLeftover().catch(() => {});

@@ -46,7 +46,7 @@ chrome --kiosk http://localhost:4000/
 
 Admin → **Live Stream** sends the display's camera (the same input as the live feed, e.g. NDI) and its microphone to YouTube, a Facebook Page, or both, with the stream title in a banner, the masjid logo and, if you like, a QR code drawn on the video.
 
-How it works: the display page (open in Chrome **on the display PC**, at `http://localhost:4000/`) records the camera and mic, draws the title banner, logo and QR code onto the video, and hands the recording to the local server. The server encodes it once with FFmpeg and pushes a copy to each platform over RTMPS. If one platform drops, only that one reconnects. Only a display opened on the PC itself (localhost) is accepted as the source, and only one tab there sends at a time; `/?test=…` preview tabs never do.
+How it works: the display page (open in Chrome **on the display PC**, at `http://localhost:4000/`) records the camera and mic, draws the title banner, logo and QR code onto the video, and hands the recording to the local server. The server encodes it once with FFmpeg. Direct mode sends a copy to each platform over RTMPS. The optional relay forwards a single upload from the PC. If one platform drops, only that one reconnects. Only a display opened on the PC itself (localhost) is accepted as the source, and only one tab there sends at a time; `/?test=…` preview tabs never do.
 
 ### Setup, once
 
@@ -101,6 +101,15 @@ The title banner, the logo and a QR code each have a switch, a place and a size.
 - **Size:** − and + (50% to 200%).
 - **QR code:** paste the link (https:// is added if it's missing) and an optional short text under it, e.g. *Scan to donate*. It's drawn as a white card, sharp enough to scan even when a slow upload lowers the stream to 360p.
 
+### Upload route
+
+**Admin → Live Stream → Setup → Upload route** defaults to **Direct**. The saved choice applies to manual, scheduled, website and resumed streams. Stop the stream before changing it.
+
+- **Direct** sends one copy to each platform from the display PC.
+- **Relay** sends one copy to the MIC relay for forwarding. It requests an eight-second buffer on top of platform delay. A short network gap may use that reserve. A sustained shortage of bandwidth can still lower quality.
+- Deploy the service described in the [website developer handoff](STREAMING_RELAY.md) first. Install dependencies, rebuild, set the bare HTTPS origin in `STREAM_RELAY_URL` and the dedicated key in `STREAM_RELAY_KEY` in the PC's `.env`, then restart ManarahScreen. Use **Check relay** to test the secure connection without sending video. Then select **Relay**. Verify actual publication on each platform during a controlled test.
+- The relay receives stream addresses and keys. Google and Facebook account tokens stay on the PC. Use only a trusted relay. If the initial connection fails, the stream cannot start. If it drops during a broadcast, the PC retries the relay. To switch back, stop the stream, wait for buffered video to finish, choose **Direct** and start again.
+
 ### From the website (Muse)
 
 Admins can ask Muse in WhatsApp to start the stream now, stop it now, or schedule it for a date and time, from anywhere. The masjid website keeps those requests. The display PC checks in with the website every 15 seconds, acts on them, and reports back how the stream is going, which Muse repeats to admins. The website's side is described in `STREAM_API.md` in the website repo.
@@ -143,8 +152,8 @@ The server writes asynchronously to `stream-logs` beside its database. It limits
 
 ### Notes
 
-- **Quality → Measured upload speed (Mbps)** is optional. Test the display PC with streaming stopped and enter the upload result. Save it to plan the next start, including website and scheduled starts. The server budgets 80% of this speed across the configured destinations, including audio and estimated overhead. Check **Next stream** for the resulting settings. Clear the field and save to start at the full selected quality again.
-- At full quality allow about 3.5 Mbit/s per platform at 720p or 5 at 1080p. Each platform needs its own upload. If video continues to queue, quality can drop for the rest of that stream, causing a short pause. At minimum quality the server can drop stale video and reconnect an output that is still at least 15 seconds behind and failing to catch up. This can interrupt that output briefly. A persistently slow connection may require streaming to fewer platforms.
+- **Quality → Measured upload speed (Mbps)** is optional. Test the display PC with streaming stopped and enter the upload result. Save it to plan the next start, including website and scheduled starts. The server budgets 80% of this speed across the required uploads, including audio and estimated overhead. Check **Next stream** for the resulting settings. Clear the field and save to start at the full selected quality again.
+- At full quality allow about 3.5 Mbit/s per upload at 720p or 5 at 1080p. Relay uses one upload even with both platforms enabled. If video continues to queue, quality can drop for the rest of that stream, causing a short pause. At minimum quality the server can drop stale video and reconnect an output that is still at least 15 seconds behind and failing to catch up. This can interrupt that output briefly. A persistently slow connection may require streaming to fewer platforms.
 - If the server restarts while streaming, it resumes on its own (on the same YouTube video and Facebook live video when they're connected).
 - If the display has no microphone, the stream carries silence (platforms expect a sound track) and the Sound check says so.
 - If the camera or recording freezes, the display restarts the recording by itself within about 10 seconds.
