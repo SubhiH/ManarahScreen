@@ -83,7 +83,7 @@ export type StreamStatus = {
    * `floor`: already the lowest.
    */
   quality?: { height: number; videoKbps: number; reduced: boolean; changing: boolean; floor: boolean };
-  relay?: { connected: boolean; behind: number; pendingBytes: number };
+  relay?: ReturnType<RelayClient['stats']> & { behind: number };
   destinations: DestinationStatus[];
   ffmpeg: string;
 };
@@ -474,8 +474,11 @@ export class Streamer {
     // FFmpeg's average speed includes probing the input during startup.
     const run = this.run;
     if (run && Date.now() - run.startedAt >= 12_000 && parseFloat(run.speed ?? '') < 0.95) return true;
-    if (this.relay && (!this.relay.connected || this.relayBehind >= SATURATED_S)) return true;
-    if ((this.hostCpuPct ?? 0) >= 85 || this.newRecordingWanted) return true;
+    if ((this.hostCpuPct ?? 0) >= 85) return true;
+    // The camera preview stays on this PC. A remote relay reconnect or
+    // Internet backlog cannot be relieved by dropping local preview frames.
+    if (this.relay) return false;
+    if (this.newRecordingWanted) return true;
     return [...this.pushers.values()].some((p) => (p.behind ?? 0) >= SATURATED_S || p.status.state === 'retrying');
   }
 
@@ -514,7 +517,7 @@ export class Streamer {
           }
         : undefined,
       relay: this.relay && {
-        connected: this.relay.connected, behind: Math.round(this.relayBehind), pendingBytes: this.relay.pendingBytes,
+        ...this.relay.stats(), behind: this.relay.pendingBytes ? Math.round(this.relayBehind) : 0,
       },
       destinations: [...this.pushers.values()].map((p) => {
         if (this.relay && p.dest && receiving) return this.relay.destination(p.status);
@@ -655,19 +658,32 @@ export class Streamer {
       this.relayBehind = this.relay.pendingBytes / Math.max(made ?? nominal, nominal / 4);
       if (this.relayBehind < SATURATED_S) this.relayBehindSince = undefined;
       else this.relayBehindSince ??= now;
-      if (!this.newRecordingWanted && this.relayBehind >= BEHIND_LIMIT_S &&
-          now - (this.relayBehindSince ?? now) >= SUSTAINED_MS) {
+      const repeatedLoss = this.relay.recovery.takeReduction();
+      const sustained = this.relayBehind >= BEHIND_LIMIT_S && now - (this.relayBehindSince ?? now) >= SUSTAINED_MS;
+      if (!this.newRecordingWanted && (repeatedLoss || sustained)) {
         const behindSeconds = Math.round(this.relayBehind);
+        const cause = repeatedLoss ? 'repeated_disconnects' : 'backlog';
         if (this.level < LEVELS.length - 1) {
           this.sample();
-          const q = LEVELS[++this.level];
+          // Two uploads each lost over half their data. Skip one intermediate
+          // rung, but never carry the reduction into a later broadcast.
+          this.level = Math.min(this.level + (repeatedLoss ? 2 : 1), LEVELS.length - 1);
+          const q = LEVELS[this.level];
           this.newRecordingWanted = 'lowering the quality to fit the relay upload';
-          streamEvent('quality.reduced', { relay: true, behindSeconds, height: q.height, targetKbps: q.videoKbps });
-          this.log(`relay upload ${behindSeconds}s behind — lowering to ${q.height}p at ${q.videoKbps} kbps`);
-          this.relay.discardBacklog();
+          streamEvent('quality.reduced', { relay: true, cause, behindSeconds, height: q.height, targetKbps: q.videoKbps });
+          const reason = repeatedLoss ? 'relay repeatedly disconnected with video queued' : `relay upload ${behindSeconds}s behind`;
+          this.log(`${reason} — lowering to ${q.height}p at ${q.videoKbps} kbps`);
+          this.relay.recovery.reset();
+          this.relayBehindSince = undefined;
+          // After a disconnect the old queue is already gone. Keep the new socket.
+          if (sustained) this.relay.discardBacklog();
         } else if (this.relayBehind >= FLOOR_BACKLOG_S) {
           streamEvent('relay.backlog', { behindSeconds });
           this.relay.discardBacklog();
+        } else if (!this.floorWarned) {
+          this.floorWarned = true;
+          streamEvent('quality.floor', { relay: true, cause, behindSeconds });
+          this.log('relay upload cannot keep up even at the lowest quality');
         }
       }
       return;

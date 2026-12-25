@@ -50,6 +50,8 @@ Reply promptly when the relay can accept that request. The PC allows ten seconds
 
 A probe checks authorization, protocol and service readiness. Allocate no output, create no session and leave any running broadcast alone. The PC disconnects after the reply. For a start, reserve one active session for this credential. Reject an unsupported version or conflicting active session by closing the socket with a policy error. The PC waits for `ready` before asking the platforms to create broadcasts.
 
+The optional **Test relay upload** action uses a temporary start with an empty destination list. It sends MPEG-TS null packets (PID 8191) for 12 seconds and uses the regular receive counters. No platform connections or decoding are needed. A real start can preempt the test with the same session ID.
+
 ### 2. Destination snapshots
 
 After `ready`, the PC sends the **entire desired list** whenever it changes. An empty list is normal while the PC contacts both platforms. Either one may be ready first. Examples use dummy keys.

@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
-import { RelayClient, relayConfig } from '../server/relay';
+import { RelayClient, RelayRecovery, relayConfig } from '../server/relay';
 import { parseRelayPaste } from '../web/src/lib/relayPaste';
 import { planStreamStart, Streamer } from '../server/stream';
 
@@ -51,6 +51,31 @@ test('a new pair never borrows credentials from the environment', (t) => {
   assert.equal(relayConfig({ origin: 'https://new.example', key })?.endpoint, 'wss://new.example/api/relay/video');
 });
 
+test('backlog survives repeated short relay sessions even when watchdog samples see zero', () => {
+  const recovery = new RelayRecovery();
+  recovery.closed(10_000, 8400, 3_200_000, 260_000);
+  assert.equal(recovery.takeReduction(), false);
+  recovery.closed(20_000, 8300, 3_200_000, 140_000);
+  assert.equal(recovery.takeReduction(), true);
+  assert.equal(recovery.takeReduction(), false);
+  recovery.closed(30_000, 8400, 3_200_000, 250_000);
+  recovery.reset();
+  recovery.closed(40_000, 8400, 3_200_000, 250_000);
+  assert.equal(recovery.takeReduction(), false);
+});
+
+test('healthy, brief, unmeasured or unrelated disconnects do not lower quality', () => {
+  const recovery = new RelayRecovery();
+  for (const [duration, received] of [[8500, 3_000_000], [2000, 1000], [8500, 0]]) {
+    recovery.closed(10_000, 8400, 3_200_000, 260_000);
+    recovery.closed(20_000, duration, 3_200_000, received);
+    assert.equal(recovery.takeReduction(), false);
+  }
+  recovery.closed(40_000, 8400, 3_200_000, 260_000);
+  recovery.closed(90_000, 8400, 3_200_000, 260_000);
+  assert.equal(recovery.takeReduction(), false);
+});
+
 async function fixture(t: TestContext, version = 1) {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(server, 'listening');
@@ -91,6 +116,23 @@ test('probe sends no session, targets or media', async (t) => {
   await client.stop();
   assert.deepEqual(controls, [{ type: 'probe', version: 1 }]);
   assert.equal(media.length, 0);
+});
+
+test('upload test uses only null packets and relinquishes its session for an actual start', async (t) => {
+  const { client, controls, media } = await fixture(t);
+  const result = assert.rejects(client.testUpload(), /cancelled/);
+  await until(() => media.length >= 2);
+  client.stop();
+  await result;
+  assert.deepEqual(controls.map(m => m.type), ['start', 'destinations']);
+  assert.deepEqual(controls[1].destinations, []);
+  for (const chunk of media) {
+    assert.equal(chunk.length % 188, 0);
+    for (let i = 0; i < chunk.length; i += 188) {
+      assert.equal(chunk[i], 0x47);
+      assert.equal(chunk.readUInt16BE(i + 1), 0x1fff);
+    }
+  }
 });
 
 test('incompatible relay cannot receive destinations or video', async (t) => {
@@ -141,6 +183,9 @@ test('one upload, independent reports, fresh reconnect, reset and bounded stop',
   assert.ok(!JSON.stringify(streamer.status()).includes('placeholder'));
   first.terminate();
   await until(() => !client.connected);
+  assert.equal(streamer.previewShouldSlow(), false);
+  assert.equal(streamer.status().relay?.disconnects, 1);
+  assert.equal(streamer.status().relay?.recentlyDropped, true);
   client.write(Buffer.alloc(99));
   await until(() => client.connected && controls.filter(m => m.type === 'start').length === 2 && controls.at(-1).type === 'destinations');
   assert.equal(controls.filter(m => m.type === 'start')[1].sessionId, controls[0].sessionId);

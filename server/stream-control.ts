@@ -10,7 +10,7 @@ import {
   type FacebookHealth,
 } from './facebook';
 import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
-import { RelayClient } from './relay';
+import { RelayClient, RelayError } from './relay';
 import { currentRelay, requireRelay } from './relay-settings';
 import { streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
@@ -46,6 +46,21 @@ const HEALTH_MS = 20_000;
 /** Bumped by every Go live / Stop, so a slow YouTube answer for an old stream is dropped. */
 let generation = 0;
 let draining = false;
+let uploadTest: RelayClient | undefined;
+
+export async function testRelayUpload() {
+  if (streamer.isOn() || draining || uploadTest) throw new RelayError('Wait for streaming or the current upload test to finish.');
+  const client = new RelayClient(requireRelay());
+  uploadTest = client;
+  try {
+    const result = await client.testUpload();
+    streamEvent('relay.upload_test', result);
+    return result;
+  } finally {
+    if (uploadTest === client) uploadTest = undefined;
+  }
+}
+
 export function relayDraining() {
   return draining;
 }
@@ -114,7 +129,9 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
   const s = getSettings();
   if (draining) throw new Error('The relay is finishing the previous stream. Try again in a few seconds.');
   if (streamer.isOn() && streamer.status().relay) throw new Error('Stop the current relay stream first.');
-  const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay()) : undefined;
+  // A scheduled or remote start takes priority. Reuse the test session ID
+  // so the service can replace its socket even before seeing the close.
+  const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay(), uploadTest?.sessionId) : undefined;
   const { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan } = streamTargets(s);
   if (!facebookApi && !facebookKey && !youtubeApi && !youtubeKey) {
     streamEvent('stream.rejected', { from, youtubeAuthProblem: !!yt.problem, facebookAuthProblem: !!fb.problem });
@@ -122,6 +139,8 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
     if (s.streamFacebookEnabled && fb.problem) throw new Error(fb.problem);
     throw new Error('Turn on YouTube or Facebook below and connect it (or add its stream key) first.');
   }
+  uploadTest?.stop();
+  uploadTest = undefined;
   endBroadcast();
   if (streamer.isOn()) {
     streamer.stop();

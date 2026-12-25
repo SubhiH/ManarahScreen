@@ -57,6 +57,7 @@ import {
   streamer,
   relayDraining,
   streamOverview,
+  testRelayUpload,
   tickStreamSchedule,
 } from './stream-control';
 import { sanitizeStreamSchedule, STREAM_SUBTITLE_MAX, STREAM_TITLE_MAX } from './stream-schedule';
@@ -873,6 +874,15 @@ app.delete('/api/admin/stream/relay', requireAdmin, (_req, res) => {
   }
   storeRelay(null);
   res.json({ ok: true });
+});
+
+app.post('/api/admin/stream/relay/upload-test', requireAdmin, async (_req, res) => {
+  try {
+    res.json(await testRelayUpload());
+  } catch (error) {
+    const known = error instanceof RelayError;
+    res.status(known ? 400 : 500).json({ error: known ? error.message : 'Could not test the relay upload.' });
+  }
 });
 
 app.post('/api/admin/stream/check/:platform', requireAdmin, async (req, res) => {

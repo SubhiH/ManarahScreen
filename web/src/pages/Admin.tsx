@@ -826,7 +826,8 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const origin = useRef<HTMLInputElement>(null);
   const key = useRef<HTMLInputElement>(null);
   const probe = useConnectionTest('relay');
-  const locked = !st || st.on || st.draining || update.isPending || saving || probe.isPending;
+  const test = useMutation({ mutationFn: api.adminTestRelayUpload });
+  const locked = !st || st.on || st.draining || update.isPending || saving || probe.isPending || test.isPending;
 
   function paste(e: React.ClipboardEvent<HTMLInputElement>) {
     const text = e.clipboardData.getData('text');
@@ -845,6 +846,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
     setProblem('');
     setNotice('');
     probe.reset();
+    test.reset();
     setSaving(true);
     try {
       if (remove) await api.adminRemoveRelay();
@@ -916,11 +918,27 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
               {probe.isPending ? 'Checking…' : 'Check relay'}
             </button>
             <button type="button" className={btnSecondary} disabled={locked}
+              onClick={() => { setProblem(''); setNotice(''); probe.reset(); test.mutate(); }}>
+              {test.isPending ? 'Testing upload…' : 'Test relay upload'}
+            </button>
+            <button type="button" className={btnSecondary} disabled={locked}
               onClick={() => { setEditing(true); setNotice(''); setProblem(''); probe.reset(); }}>Change settings</button>
             {st.relaySource === 'admin' && s.streamMode === 'direct' && (
               <button type="button" className={btnSecondary} disabled={locked} onClick={() => void changeRelay(true)}>Remove settings</button>
             )}
           </div>
+          <span className="text-xs text-theme-text-dim">
+            The 12-second upload test sends up to 4.5 Mbps of test data from the display PC. It uses no camera and creates no broadcasts.
+          </span>
+          {test.error && <span role="alert" className="text-red-400">{test.error.message}</span>}
+          {test.data && (
+            <span role="status" className={test.data.complete && test.data.kbps >= 3400 ? 'text-emerald-400' : 'text-amber-400'}>
+              Relay received {(test.data.kbps / 1000).toFixed(2)} Mbps over {(test.data.ms / 1000).toFixed(1)}s.{' '}
+              {!test.data.complete ? 'Test interrupted. Check the connection before going live.'
+                : test.data.kbps < 3400 ? 'Below the full 720p target of about 3.4 Mbps.'
+                : 'Reached the full 720p target in this test.'}
+            </span>
+          )}
           {probe.data && <span className="text-emerald-400">{probe.data.message}</span>}
           {probe.error && <span role="alert" className="text-red-400">{probe.error.message}</span>}
         </div>
@@ -1189,8 +1207,7 @@ function LiveChecks({ st }: { st: StreamStatus }) {
       )}
       {st.receiving && st.sourceError && <span className="text-xs text-amber-400">{st.sourceError}</span>}
       {st.receiving && <SoundCheck st={st} />}
-      {st.relay && <StatusRow label="Relay" tone={st.relay.connected ? 'ok' : 'wait'}
-        text={st.relay.connected ? 'Connected · 8s target buffer' : 'Connecting to the relay…'} />}
+      {st.relay && <RelayCheck st={st} />}
       {st.receiving && <UploadCheck st={st} />}
       {st.destinations.map((d) => {
         const c = lagging(destinationCheck(d, st), d);
@@ -1265,12 +1282,31 @@ function fmtMbps(kbps: number): string {
   return `${(kbps / 1000).toFixed(1)} Mbit/s`;
 }
 
+function RelayCheck({ st }: { st: StreamStatus }) {
+  const r = st.relay!;
+  const live = st.destinations.some(d => d.state === 'live');
+  const unstable = r.recentlyDropped && r.disconnects >= 2 && !live;
+  const stalled = !live && r.mediaSeconds >= 25;
+  const rate = r.receiveKbps !== undefined ? ` · receiving ${fmtMbps(r.receiveKbps)}` : '';
+  const drops = r.disconnects ? ` · ${r.disconnects} disconnect${r.disconnects === 1 ? '' : 's'}` : '';
+  const text = !r.connected ? 'Connecting to the relay…'
+    : unstable ? 'Repeated disconnects. Neither platform is receiving a confirmed stream.'
+    : stalled ? 'Connected, still waiting for platform output.'
+    : live ? 'Forwarding video'
+    : r.mediaSeconds ? 'Waiting for platform output · 8s target buffer' : 'Connected · waiting for video';
+  return (
+    <StatusRow label="Relay" tone={unstable || stalled ? 'bad' : live && r.connected ? 'ok' : 'wait'} text={text + rate + drops}>
+      {unstable && <span>Check for competing uploads and review the relay logs.</span>}
+    </StatusRow>
+  );
+}
+
 /** Is the internet upload keeping up with every platform's copy, and at what quality? */
 function UploadCheck({ st }: { st: StreamStatus }) {
   const q = st.quality;
   if (!q) return null;
   const live = st.destinations.filter((d) => d.state === 'live');
-  if (!live.length) return null;
+  if (!live.length && !st.relay) return null;
   const behind = st.relay?.behind ?? Math.max(0, ...live.map((d) => d.behind ?? 0));
   const what = `${q.height}p, ${fmtMbps(q.videoKbps)}${st.relay ? ' to relay' : live.length > 1 ? ' to each platform' : ''}`;
   if (q.changing) {
@@ -1296,6 +1332,9 @@ function UploadCheck({ st }: { st: StreamStatus }) {
         text={`Falling behind by ${behind}s at ${what}. If it doesn't catch up, the quality is lowered automatically.`}
       />
     );
+  }
+  if (!live.length) {
+    return <StatusRow tone="wait" label="Upload" text={`Encoder target · ${what}`} />;
   }
   if (q.reduced) {
     return (

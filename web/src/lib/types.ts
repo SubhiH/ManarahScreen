@@ -153,7 +153,10 @@ export type StreamStatus = {
   relayConfigured: boolean;
   relayOrigin?: string;
   relaySource?: 'admin' | 'environment';
-  relay?: { connected: boolean; behind: number; pendingBytes: number };
+  relay?: {
+    connected: boolean; behind: number; pendingBytes: number;
+    disconnects: number; recentlyDropped: boolean; mediaSeconds: number; receiveKbps?: number;
+  };
   nextStart?: { copies: number; height: number; videoKbps: number; totalKbps: number; overBudget: boolean };
   receiving: boolean;
   lastChunkAgo: number | null;
