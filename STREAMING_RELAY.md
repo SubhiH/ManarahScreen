@@ -1,6 +1,16 @@
 # MIC streaming relay · website developer handoff
 
-**Requested deliverable** — Build and deploy a small relay service in a separate `streaming-relay/` directory in MaldenMasjidWebsite. The ManarahScreen client implements the v1 protocol below. The relay service is the missing piece. Please return the deployed HTTPS origin, a secure way to provision a dedicated key, a deployment and rollback runbook, and results from the acceptance tests below.
+ManarahScreen supports the original v1 handoff below and the optional v2 sender. The website team's `streaming-relay/PROTOCOL.md` and `tools/sender.mjs` define the current wire protocol. See [the PC test steps](README.md#verify-720p-without-publishing) for rollout.
+
+## Protocol v2 on the PC
+
+- Probe with v1 before opening a v2 session. A successful response without v2 support selects v1 for broadcasts. Explicit v2 tests fail on an older service. Direct mode always requires operator selection.
+- Use the same authenticated endpoint for control and up to eight video connections. Send destinations only on control. Video tests always send an empty list. The public test ID and the private broadcast session ID are separate.
+- Split one 720p encode into numbered pieces of at most 16 KiB. Only contiguous acknowledgments release stored media. Selective acknowledgments release connection capacity. Resume the same session after a connection loss, and log any skip when the PC queue exceeds 30 seconds or 12 MiB.
+- Fill the 20-second reserve before forwarding. Change the bitrate at 720p by incrementing the recording number without a v1 reset. Allow 45 seconds for the final stop confirmation before closing platform broadcasts.
+- Send `pc` diagnostics every five seconds during uploads on v2 and on v1 services that advertise supported versions. The admin preview pauses during tests and broadcasts.
+
+## Original v1 handoff
 
 ## Goal and boundaries
 
@@ -52,7 +62,7 @@ A probe checks authorization, protocol and service readiness. Allocate no output
 
 The optional **Test relay upload** action uses a temporary start with an empty destination list. It sends MPEG-TS null packets (PID 8191) for 12 seconds and uses the regular receive counters. No platform connections or decoding are needed. A real start can preempt the test with the same session ID.
 
-**720p video upload test** uses the same v1 start, with the test ID as `sessionId` and no destinations throughout. It sends H.264/AAC MPEG-TS at 30 fps for 180 or 1800 seconds. Look for frames 0–5399 or 0–53999. The PC checks the final byte count and requires `stopped`. A disconnect ends the test. Manual, scheduled and website streams may cancel it at any point. Keep the test ID in diagnostics without logging any keys.
+**720p video upload test** uses the same v1 start, with a separate `testId` and no destinations throughout. It sends H.264/AAC MPEG-TS at 30 fps for 180 or 1800 seconds. Look for frames 0–5399 or 0–53999. The PC checks the final byte count and requires `stopped`. A disconnect ends the test. Manual, scheduled and website streams may cancel it at any point. Keep the test ID in diagnostics without logging any keys.
 
 ### 2. Destination snapshots
 

@@ -762,6 +762,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
     refetchInterval: 2_000,
   });
   const st = statusQ.data;
+  const enhanced = s.streamMode === 'relay' && s.streamRelayV2;
 
   return (
     <>
@@ -780,21 +781,23 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
 
       <CollapsibleCard
         title="Quality"
-        summary={s.streamUploadMbps ? `${s.streamQuality} · ${s.streamUploadMbps} Mbps upload` : s.streamQuality}
+        summary={enhanced ? '720p · Relay v2' : s.streamUploadMbps ? `${s.streamQuality} · ${s.streamUploadMbps} Mbps upload` : s.streamQuality}
       >
         <Field
           label="Maximum resolution"
-          hint="At full quality each upload needs about 3.5 Mbps for 720p or 5 Mbps for 1080p. If video falls behind, quality can drop during the stream."
+          hint={enhanced ? 'Relay v2 keeps 720p and adapts the bitrate. Direct and v1 retain your saved resolution.' :
+            'At full quality each upload needs about 3.5 Mbps for 720p or 5 Mbps for 1080p. If video falls behind, quality can drop during the stream.'}
         >
           <div className="flex gap-2">
             {(['720p', '1080p'] as const).map((q) => (
               <button
                 key={q}
                 type="button"
+                disabled={enhanced}
                 onClick={() => save({ streamQuality: q })}
                 className={cn(
                   'rounded-md border px-4 py-2 text-sm font-semibold',
-                  s.streamQuality === q
+                  (enhanced ? '720p' : s.streamQuality) === q
                     ? 'border-theme-accent bg-theme-accent/10 text-theme-accent'
                     : 'border-theme-border/10 text-theme-text-dim hover:bg-theme-border/5',
                 )}
@@ -816,6 +819,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
 
 function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['uploadTests']>; locked: boolean }) {
   const qc = useQueryClient();
+  const [lanes, setLanes] = useState(0);
   const [videoKbps, setRate] = useState(1400);
   const [seconds, setDuration] = useState(180);
   const run = useMutation({
@@ -828,9 +832,16 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
       <strong>720p video upload test</strong>
       <p className="text-theme-text-dim">
         Sends numbered test video with a clock and a test tone to the relay only. No camera or publishing.
+        Test v2 with one connection first, then eight at the same bitrate. This choice only affects the test.
         Disconnect remote desktop during the five-second countdown. A real stream cancels the test.
       </p>
       <div className="flex flex-wrap items-center gap-2">
+        <select className={btnSecondary} aria-label="Test upload connections" value={lanes}
+          disabled={locked} onChange={e => setLanes(Number(e.target.value))}>
+          <option value={0}>v1 · 1 connection</option>
+          <option value={1}>v2 · 1 connection</option>
+          <option value={8}>v2 · 8 connections</option>
+        </select>
         <select className={btnSecondary} aria-label="Test video bitrate" value={videoKbps}
           disabled={locked} onChange={e => setRate(Number(e.target.value))}>
           {[1400, 2000, 3000].map(rate => <option key={rate} value={rate}>{rate} kbps video</option>)}
@@ -843,7 +854,7 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
         {current ? <button type="button" className={btnSecondary} disabled={run.isPending}
           onClick={() => run.mutate(null)}>Cancel video test</button> :
           <button type="button" className={btnSecondary} disabled={locked || run.isPending}
-            onClick={() => run.mutate({ seconds, videoKbps })}>Start video test in 5 seconds</button>}
+            onClick={() => run.mutate({ seconds, videoKbps, lanes })}>Start video test in 5 seconds</button>}
       </div>
       {run.error && <span role="alert" className="text-red-400">{run.error.message}</span>}
       {current?.phase === 'waiting' && <strong role="status">Disconnect remote desktop now.</strong>}
@@ -852,9 +863,14 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
           <summary className="cursor-pointer">
             <strong className={r.phase === 'pass' ? 'text-emerald-400' : r.phase === 'fail' ? 'text-red-400' : 'text-amber-400'}>
               {r.phase.toUpperCase()}
-            </strong> · {r.videoKbps} kbps · {r.seconds / 60} min · {new Date(r.at).toLocaleString()}
+            </strong> · {r.lanes ? `v2 × ${r.lanes}` : 'v1'} · {r.videoKbps} kbps · {r.seconds / 60} min · {new Date(r.at).toLocaleString()}
           </summary>
           {r.note && <p>{r.note}</p>}
+          {r.parsedFrames !== undefined && (
+            <p>Relay parsed {r.parsedFrames.toLocaleString()} frames · {r.skippedFrames ?? '—'} skipped
+              {r.lanes ? <> · {r.peakLanes ?? 0} connections at peak · {r.recoveredChunks ?? '—'} pieces recovered · {r.underruns ?? '—'} pauses</> : null}
+              {r.drain && <> · stop result {r.drain}</>}</p>
+          )}
           <p>{Math.floor(r.elapsedMs / 1000)}s · {r.frames.toLocaleString()} / {(r.seconds * 30).toLocaleString()} source frames
             {r.encodedKbps !== undefined && <> · encoded {fmtMbps(r.encodedKbps)}</>}
             {r.receiveKbps !== undefined && <> · received {fmtMbps(r.receiveKbps)}</>}
@@ -889,7 +905,7 @@ function UploadTestResult({ label, result }: { label: string; result: RelayUploa
 function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const qc = useQueryClient();
   const update = useMutation({
-    mutationFn: (streamMode: SettingsState['streamMode']) => api.adminPutSettings({ streamMode }),
+    mutationFn: (patch: { streamMode: SettingsState['streamMode'] } | { streamRelayV2: boolean }) => api.adminPutSettings(patch),
     onSuccess: () => Promise.all([
       qc.invalidateQueries({ queryKey: ['admin-settings'] }),
       qc.invalidateQueries({ queryKey: ['admin-stream'] }),
@@ -952,7 +968,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
     }
   }
   return (
-    <CollapsibleCard title="Upload route" summary={s.streamMode === 'relay' ? 'Relay · one upload' : 'Direct · one upload per platform'}>
+    <CollapsibleCard title="Upload route" summary={s.streamMode === 'relay' ? (s.streamRelayV2 ? 'Relay v2 · 8 connections' : 'Relay v1 · one connection') : 'Direct · one upload per platform'}>
       <Field label="Send video from this PC" hint="Applies to manual, website and scheduled streams. Stop streaming before changing routes.">
         <div className="flex gap-2">
           {(['direct', 'relay'] as const).map(mode => (
@@ -961,7 +977,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
               type="button"
               aria-pressed={mode === s.streamMode}
               disabled={locked || editing || (mode === 'relay' && !st?.relayConfigured)}
-              onClick={() => update.mutate(mode)}
+              onClick={() => update.mutate({ streamMode: mode })}
               className={mode === s.streamMode ? btnPrimary : btnSecondary}
             >
               {mode === 'direct' ? 'Direct' : 'Relay'}
@@ -970,9 +986,22 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
         </div>
       </Field>
       <p className="text-sm text-theme-text-dim">
-        Direct sends one copy to each platform. Relay sends one copy to the MIC relay, which buffers about 8 seconds
-        and forwards it to both platforms. If the relay fails, Direct stays off.
+        Direct sends one copy to each platform. Relay sends one copy to MIC for both platforms. If the relay fails, Direct stays off.
       </p>
+      {s.streamMode === 'relay' && st?.relayConfigured && (
+        <Field label="Relay protocol for broadcasts"
+          hint="v2 splits one 720p upload across eight connections and fills a 20-second reserve before forwarding. Older relays use v1 automatically.">
+          <div className="flex flex-wrap gap-2">
+            {[false, true].map(v2 => (
+              <button key={String(v2)} type="button" aria-pressed={!!s.streamRelayV2 === v2}
+                className={!!s.streamRelayV2 === v2 ? btnPrimary : btnSecondary}
+                disabled={locked || editing} onClick={() => update.mutate({ streamRelayV2: v2 })}>
+                {v2 ? 'v2 · 8 connections' : 'v1 · 1 connection'}
+              </button>
+            ))}
+          </div>
+        </Field>
+      )}
       {st && (editing || !st.relayConfigured ? (
         <form className="flex flex-col gap-3" autoComplete="off" onSubmit={e => { e.preventDefault(); void changeRelay(); }}>
           <p className="text-sm text-theme-text-dim">
@@ -1018,7 +1047,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
             )}
           </div>
           <span className="text-xs text-theme-text-dim">
-            Both tests send up to 4.5 Mbps for 12 seconds without using the camera or going live.
+            These 12-second tests use one v1 connection at up to 4.5 Mbps. Use the 720p test below to compare v2 connections.
             For the delayed test, disconnect remote desktop immediately and return in about 30 seconds. This PC saves both results here.
           </span>
           {test.error && <span role="alert" className="text-red-400">{test.error.message}</span>}
@@ -1152,6 +1181,7 @@ function GoLivePanel({ s, st }: { s: SettingsState; st?: StreamStatus }) {
           {({
             drained: 'Relay confirmed the final buffer drained.',
             timeout: 'Relay drain timed out. The ending may be missing.',
+            missing: 'The relay finished with missing video. Check the streaming log.',
             interrupted: 'Relay disconnected before confirming the ending.',
             immediate: 'Stopped immediately. Buffered video may be missing.',
             empty: 'No video was queued for the relay.',
@@ -1285,7 +1315,7 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
           />
         )}
       </div>
-      <StatusRow label="Upload route" tone="off" text={s.streamMode === 'relay' ? 'Relay · one upload' : 'Direct · one upload per platform'} />
+      <StatusRow label="Upload route" tone="off" text={s.streamMode === 'relay' ? (s.streamRelayV2 ? 'Relay v2 · 8 connections' : 'Relay v1 · one connection') : 'Direct · one upload per platform'} />
       <StartEstimate plan={st.nextStart} />
       {(yt.connected || fb.connected) && (
         <div className="flex flex-wrap items-center gap-2">
@@ -1330,7 +1360,10 @@ function LiveChecks({ st }: { st: StreamStatus }) {
             key={d.id}
             tone={c.tone}
             label={d.label}
-            text={st.relay && d.sendKbps !== undefined ? c.text + ' · relay output ' + fmtMbps(d.sendKbps) : c.text}
+            text={st.relay ? c.text +
+              (d.sendKbps !== undefined ? ' · relay output ' + fmtMbps(d.sendKbps) : '') +
+              (d.playedSeconds !== undefined ? ` · ${Math.floor(d.playedSeconds)}s forwarded` : '') +
+              (d.skippedFrames ? ` · ${d.skippedFrames} frames skipped` : '') : c.text}
             link={producer ? 'https://www.facebook.com/live/producer' : pageLink ?? d.watchUrl}
             linkText={producer ? 'Open Live Producer ↗' : pageLink ? 'Open on Facebook ↗' : undefined}
           />
@@ -1397,22 +1430,28 @@ function RelayCheck({ st }: { st: StreamStatus }) {
   const r = st.relay!;
   const live = st.destinations.some(d => d.state === 'live');
   const unstable = r.recentlyDropped && r.disconnects >= 2 && !live;
-  const stalled = !live && r.mediaSeconds >= 25;
+  const filling = r.protocol === 2 && r.fillSeconds === undefined && !live;
+  const stalled = !live && !filling && r.mediaSeconds >= (r.fillSeconds ?? 0) + 25;
   const rate = r.receiveKbps !== undefined ? ` · receiving ${fmtMbps(r.receiveKbps)}` : '';
   const drops = r.disconnects ? ` · ${r.disconnects} disconnect${r.disconnects === 1 ? '' : 's'}` : '';
-  const text = !r.connected ? 'Connecting to the relay…'
+  const text = r.problem ?? (!r.connected ? 'Connecting to the relay…'
+    : filling ? 'Building the video reserve before going live'
     : unstable ? 'Repeated disconnects. Neither platform is receiving a confirmed stream.'
     : stalled ? 'Connected, still waiting for platform output.'
     : live ? 'Forwarding video'
-    : r.mediaSeconds ? 'Waiting for platform output' : 'Connected · waiting for video';
+    : r.mediaSeconds ? 'Waiting for platform output' : 'Connected · waiting for video');
   return (
-    <StatusRow label="Relay" tone={unstable || stalled ? 'bad' : live && r.connected ? 'ok' : 'wait'} text={text + rate + drops}>
+    <StatusRow label="Relay" tone={r.problem || unstable || stalled ? 'bad' : live && r.connected ? 'ok' : 'wait'} text={text + rate + drops}>
       <span>Relay v{r.protocol} · {r.targetSeconds}s target · oldest unconfirmed upload {(r.queueAgeMs / 1000).toFixed(1)}s.
         {' '}{r.reserveMs === undefined ? 'Reserve unavailable' : `Measured reserve ${(r.reserveMs / 1000).toFixed(1)}s`}.
         Viewer delay unmeasured.</span>
+      {r.protocol === 1 && r.requestedV2 && r.connected && <span>Using v1 because the relay did not advertise v2.</span>}
+      {r.protocol === 2 && <span>{r.lanes} of 8 video connections · {r.resent} pieces resent · {r.recoveredChunks ?? '—'} recovered
+        {' '}· {r.abandonedChunks ?? '—'} missing · {r.underruns ?? '—'} pauses</span>}
+      {r.tooSlow && <span className="text-amber-400">The relay recently received video too slowly to maintain its reserve.</span>}
       {r.framesParsed !== undefined && <span>Relay parsed {r.framesParsed.toLocaleString()} frames.</span>}
       {!!r.skippedFrames && <span className="text-amber-400">Relay skipped {r.skippedFrames.toLocaleString()} frames.</span>}
-      {!!r.resets && <span className="text-amber-400">{r.resets} encoder resets. Buffered video may have been skipped.</span>}
+      {!!r.resets && <span className="text-amber-400">{r.resets} {r.protocol === 2 ? 'relay restarts' : 'encoder resets'}. Buffered video may have been skipped.</span>}
       {r.lastGap && <span className="text-amber-400">Last possible gap at {new Date(r.lastGap.at).toLocaleTimeString()} · {(r.lastGap.ageMs / 1000).toFixed(1)}s of pending or skipped upload.</span>}
       {unstable && <span>Check for competing uploads and review the relay logs.</span>}
     </StatusRow>
@@ -1432,7 +1471,7 @@ function UploadCheck({ st }: { st: StreamStatus }) {
       <StatusRow
         tone="wait"
         label="Upload"
-        text="Too slow for this quality: switching to a lower one (viewers see a pause of a few seconds)…"
+        text={st.relay?.protocol === 2 ? 'Adjusting bitrate at 720p…' : 'Switching to a lower quality. Viewers may see a brief pause.'}
       />
     );
   }
@@ -2075,10 +2114,11 @@ function StreamStudio({ s, st }: { s: SettingsState; st?: StreamStatus }) {
     document.addEventListener('visibilitychange', changed);
     return () => document.removeEventListener('visibilitychange', changed);
   }, []);
+  const paused = on || st?.draining || !!st?.uploadTests?.active;
   const previewQ = useQuery({
     queryKey: ['admin-stream-preview'],
     queryFn: () => api.adminStreamPreview(),
-    enabled: visible,
+    enabled: visible && !paused,
     refetchInterval: 1_000,
   });
   const p = previewQ.data;
@@ -2114,40 +2154,48 @@ function StreamStudio({ s, st }: { s: SettingsState; st?: StreamStatus }) {
       <Card title="Go live">
         <div className="grid gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
           <div className="flex flex-col gap-2">
-            <StreamPreview
-              overlay={overlay}
-              picture={hasPicture}
-              onFps={setPreviewFps}
-              raw={!hasPicture || !!p?.raw}
-              onMove={(item, place) => draft.change({ [PLACE_KEY[item]]: place }, 400)}
-            />
-            <span className="text-xs text-theme-text-dim">
-              {hasPicture ? (
-                <>
-                  <span className="font-semibold text-theme-text/80">Display preview{previewFps ? ` · ${previewFps} fps` : ''}</span>
-                  {' · '}Drag the banner, logo or QR code to move them, or use the controls under “On the picture”.
-                </>
-              ) : (
-                <>
-                  <span className="font-semibold text-theme-text/80">Sample picture</span> · {waitingText}
-                </>
-              )}
-            </span>
-            <div className="text-sm">
-              {hasPicture && !live && p?.micProblem ? (
-                <StatusRow tone="bad" label="Sound" text={p.micProblem} />
-              ) : hasPicture && sound ? (
-                <StatusRow
-                  tone={sound.quietFor >= QUIET_WARN_SECONDS ? 'wait' : 'ok'}
-                  label="Sound"
-                  text={
-                    sound.quietFor >= 3 ? `Quiet for ${fmtDuration(sound.quietFor)} — speak into the mic to check it.` : 'Coming in'
-                  }
-                >
-                  <LevelBar level={sound.level} quiet={sound.quietFor >= QUIET_WARN_SECONDS} />
-                </StatusRow>
-              ) : null}
-            </div>
+            {paused ? (
+              <div className="flex aspect-video items-center justify-center rounded-lg bg-black/40 p-6 text-center text-sm text-theme-text-dim">
+                Preview paused during streaming and upload tests. It will resume automatically.
+              </div>
+            ) : (
+              <>
+                <StreamPreview
+                  overlay={overlay}
+                  picture={hasPicture}
+                  onFps={setPreviewFps}
+                  raw={!hasPicture || !!p?.raw}
+                  onMove={(item, place) => draft.change({ [PLACE_KEY[item]]: place }, 400)}
+                />
+                <span className="text-xs text-theme-text-dim">
+                  {hasPicture ? (
+                    <>
+                      <span className="font-semibold text-theme-text/80">Display preview{previewFps ? ` · ${previewFps} fps` : ''}</span>
+                      {' · '}Drag the banner, logo or QR code to move them, or use the controls under “On the picture”.
+                    </>
+                  ) : (
+                    <>
+                      <span className="font-semibold text-theme-text/80">Sample picture</span> · {waitingText}
+                    </>
+                  )}
+                </span>
+                <div className="text-sm">
+                  {hasPicture && !live && p?.micProblem ? (
+                    <StatusRow tone="bad" label="Sound" text={p.micProblem} />
+                  ) : hasPicture && sound ? (
+                    <StatusRow
+                      tone={sound.quietFor >= QUIET_WARN_SECONDS ? 'wait' : 'ok'}
+                      label="Sound"
+                      text={
+                        sound.quietFor >= 3 ? `Quiet for ${fmtDuration(sound.quietFor)} — speak into the mic to check it.` : 'Coming in'
+                      }
+                    >
+                      <LevelBar level={sound.level} quiet={sound.quietFor >= QUIET_WARN_SECONDS} />
+                    </StatusRow>
+                  ) : null}
+                </div>
+              </>
+            )}
           </div>
 
           <div className="flex flex-col gap-4">

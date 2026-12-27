@@ -360,7 +360,6 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
     let previewBlockedUntil = 0;
     /** The server says Admin is looking at the preview (from the last check-in). */
     let previewWanted = false;
-    let previewSlow = false;
     let pictures: { camera: MediaStreamTrack; dispose: () => void } | null = null;
     const stopPictures = () => {
       pictures?.dispose();
@@ -434,7 +433,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       try {
         pictures = startPictures(camera, () => {
           const live = !!recorder;
-          const busy = previewSlow || queue.length > 1 || (compositor?.fps() ?? 30) < 12;
+          const busy = queue.length > 1 || (compositor?.fps() ?? 30) < 12;
           return { live, busy, level: live ? undefined : preview?.meter?.take(), micProblem: preview?.micProblem };
         }, failed);
       } catch {
@@ -451,15 +450,13 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
           isSource: boolean;
           quality?: '720p' | '1080p';
           preview?: boolean;
-          previewSlow?: boolean;
           overlay: StreamOverlay | null;
         };
         if (disposed) return;
         fullHD = state.quality !== '720p';
         overlay = state.overlay;
         compositor?.setOverlay(overlay);
-        previewSlow = !!state.previewSlow;
-        previewWanted = !!state.preview;
+        previewWanted = !state.on && !!state.preview;
         const want = state.on && state.isSource;
         if (!want && running) stopRecording();
         if (want && !running && Date.now() >= blockedUntil) void startRecording();

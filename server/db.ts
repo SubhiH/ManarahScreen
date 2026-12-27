@@ -129,6 +129,7 @@ export type SettingsShape = {
   // Streaming to YouTube / a Facebook Page from the display PC (server/stream.ts).
   streamOn: boolean;                // Go Live pressed and not stopped; survives a restart
   streamMode: 'direct' | 'relay';
+  streamRelayV2: boolean;
   streamQuality: '720p' | '1080p';
   streamUploadMbps: number;         // operator's upload speed test, 0 = no starting limit
   streamYoutubeEnabled: boolean;
@@ -213,6 +214,7 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   smartSwitchThresholdDb: -50,
   streamOn: false,
   streamMode: 'direct',
+  streamRelayV2: false,
   streamQuality: '720p',
   streamUploadMbps: 0,
   streamYoutubeEnabled: true,

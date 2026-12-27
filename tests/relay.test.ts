@@ -223,7 +223,6 @@ test('one upload, independent reports, fresh reconnect, reset and bounded stop',
   assert.ok(!JSON.stringify(streamer.status()).includes('placeholder'));
   first.terminate();
   await until(() => !client.connected);
-  assert.equal(streamer.previewShouldSlow(), false);
   assert.equal(streamer.status().relay?.disconnects, 1);
   assert.equal(streamer.status().relay?.recentlyDropped, true);
   client.write(Buffer.alloc(99));

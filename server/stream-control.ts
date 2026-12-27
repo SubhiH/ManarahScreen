@@ -9,7 +9,7 @@ import {
   facebookUpdateTitle,
   type FacebookHealth,
 } from './facebook';
-import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
+import { type DestinationId, monitorUpload, planStreamStart, Streamer, StreamStatus } from './stream';
 import { RelayClient, RelayError } from './relay';
 import { VideoTest, type VideoReport } from './relay-test';
 import { currentRelay, requireRelay } from './relay-settings';
@@ -70,20 +70,22 @@ function finishVideoTest(active: NonNullable<typeof videoTest>) {
   }
 }
 
-export function startVideoTest(seconds: number, videoKbps: number) {
+export function startVideoTest(seconds: number, videoKbps: number, lanes: 0 | 1 | 8 = 0) {
+  if (![0, 1, 8].includes(lanes)) throw new RelayError('Choose v1 or a v2 test with one or eight connections.');
   if (![180, 1800].includes(seconds) || ![1400, 2000, 3000].includes(videoKbps)) {
     throw new RelayError('Choose a supported duration and 720p video rate.');
   }
   if (streamer.isOn() || draining || relayTestActive()) throw new RelayError('Wait for the current stream or test to finish.');
   const config = requireRelay();
-  const client = new RelayClient(config);
+  const client = new RelayClient(config, undefined, lanes);
   const origin = 'https://' + new URL(config.endpoint).host;
   const test = new VideoTest(client, seconds, videoKbps);
   const timer = setTimeout(() => {
     if (videoTest === active) void test.run().finally(() => finishVideoTest(active));
   }, 5000);
-  const active = videoTest = { client, origin, test, timer };
-  streamEvent('relay.video_test_scheduled', { testId: client.sessionId, seconds, videoKbps });
+  const active = { client, origin, test, timer };
+  videoTest = active;
+  streamEvent('relay.video_test_scheduled', { testId: client.testId, seconds, videoKbps });
 }
 
 export function cancelVideoTest(note = 'Cancelled by the operator.') {
@@ -144,6 +146,7 @@ export function testRelayUpload(delayed = false) {
 
 async function runUploadTest(test: UploadTest) {
   const loop = startLoopMonitor();
+  const telemetry = monitorUpload(test.client, () => ({ level: 0 }));
   try {
     const result = await test.client.testUpload();
     streamEvent('relay.upload_test', { mode: test.mode, ...result, ...loop.sample() });
@@ -154,6 +157,7 @@ async function runUploadTest(test: UploadTest) {
     finishUploadTest(test, { error: error instanceof RelayError ? error.message : 'Could not test the relay upload.' });
     throw error;
   } finally {
+    clearInterval(telemetry);
     loop.stop();
   }
 }
@@ -222,7 +226,8 @@ function streamTargets(s: SettingsShape) {
   const copies = Number(youtubeApi || youtubeKey) + Number(facebookApi || facebookKey);
   const relay = s.streamMode === 'relay' && currentRelay();
   const measurements = relay ? videoResults(relay.origin).filter(r => r.phase === 'pass') : undefined;
-  const plan = planStreamStart(s.streamQuality, s.streamUploadMbps, s.streamMode === 'relay' ? Math.min(copies, 1) : copies, measurements);
+  const plan = planStreamStart(s.streamQuality, s.streamUploadMbps,
+    s.streamMode === 'relay' ? Math.min(copies, 1) : copies, measurements, !!relay && s.streamRelayV2);
   return { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan };
 }
 
@@ -231,9 +236,11 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
   const s = getSettings();
   if (draining) throw new Error('The relay is finishing the previous stream. Try again in a few seconds.');
   if (streamer.isOn() && streamer.status().relay) throw new Error('Stop the current relay stream first.');
-  // A scheduled or remote start takes priority. Reuse the test session ID
-  // so the service can replace its socket even before seeing the close.
-  const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay(), uploadTest?.client.sessionId ?? videoTest?.client.sessionId) : undefined;
+  // Only v1 can replace an idle test with the same session ID. A v2
+  // broadcast must never resume a test or publish its queued pattern.
+  const prior = uploadTest?.client ?? videoTest?.client;
+  const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay(),
+    !prior?.lanes && !s.streamRelayV2 ? prior?.sessionId : undefined, s.streamRelayV2 ? 8 : 0) : undefined;
   const { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan } = streamTargets(s);
   if (!facebookApi && !facebookKey && !youtubeApi && !youtubeKey) {
     streamEvent('stream.rejected', { from, youtubeAuthProblem: !!yt.problem, facebookAuthProblem: !!fb.problem });
@@ -269,13 +276,19 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
   if (relay) {
     // Check the actual socket before creating either platform broadcast.
     try {
+      if (prior?.enhanced) await prior.stop();
+      if (gen !== generation) throw new Error('Relay start cancelled.');
       await relay.connect();
-    } catch {
+      if (gen === generation && s.streamRelayV2 && !relay.enhanced) {
+        streamer.useLegacyPlan(s.streamQuality, streamTargets({ ...s, streamRelayV2: false }).plan);
+      }
+    } catch (error) {
       if (gen !== generation) throw new Error('Relay start cancelled.');
       streamer.stop();
       saveSettings({ streamOn: false });
       streamEvent('relay.start_failed', { from });
       streamEvent('stream.stop', { from: 'relay_failed' });
+      if (error instanceof RelayError) throw error;
       throw new Error('Relay unavailable. Check the relay connection under Setup or select Direct.');
     }
     if (gen !== generation) throw new Error('Relay start cancelled.');

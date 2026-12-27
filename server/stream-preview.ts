@@ -3,8 +3,7 @@ import { streamEvent } from './stream-log';
 
 /**
  * A preview of the stream for Admin: what the camera shows with the title
- * banner and logo on it, and how loud the mic is — before going live, and
- * while live.
+ * banner and logo on it, and how loud the mic is before going live.
  *
  * Only while someone looks at it: Admin asks every second, and the display
  * PC sends one shared set of small camera frames, plus the mic level when

@@ -142,10 +142,12 @@ export type StreamDestinationStatus = {
   /** While live: seconds of video waiting to upload to it. */
   behind?: number;
   /** Rate accepted by the local pusher, kbit/s. */
-  sendKbps?: number;
+  sendKbps?: number; playedSeconds?: number; restarts?: number; skippedFrames?: number;
 };
 
 export type VideoReport = {
+  lanes?: number; parsedFrames?: number; skippedFrames?: number; recoveredChunks?: number;
+  underruns?: number; peakLanes?: number; drain?: string;
   testId: string; seconds: number; videoKbps: number; at: number; phase: string; frames: number;
   elapsedMs: number; peakAgeMs: number; encodedBytes: number; receivedBytes: number;
   encodedKbps?: number; receiveKbps?: number; note?: string;
@@ -173,6 +175,9 @@ export type StreamStatus = {
     delayed?: RelayUploadResult;
   };
   relay?: {
+    lanes?: number; laneLosses?: number; recoveredChunks?: number; abandonedChunks?: number;
+    requestedV2?: boolean; problem?: string; fillSeconds?: number; tooSlow?: boolean;
+    rttMs?: number; underruns?: number; resent?: number; dropped?: number;
     reserveMs?: number; framesParsed?: number; skippedFrames?: number;
     protocol: number; targetSeconds: number; queueAgeMs: number; resets: number; lostBytes: number;
     lastGap?: { at: number; ageMs: number; pendingBytes: number };

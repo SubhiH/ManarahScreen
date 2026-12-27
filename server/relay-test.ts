@@ -3,8 +3,8 @@ import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { RelayClient } from './relay';
-import { cpuTotals, resolveFfmpeg } from './stream';
+import { RelayClient, RelayError } from './relay';
+import { cpuTotals, monitorUpload, resolveFfmpeg } from './stream';
 import { startLoopMonitor, streamEvent } from './stream-log';
 
 export function videoTestArgs(seconds: number, kbps: number) {
@@ -31,6 +31,8 @@ export function videoTestArgs(seconds: number, kbps: number) {
 
 type Phase = 'waiting' | 'connecting' | 'running' | 'finishing' | 'pass' | 'fail' | 'incomplete';
 export type VideoReport = {
+  lanes: number; parsedFrames?: number; skippedFrames?: number; recoveredChunks?: number;
+  underruns?: number; peakLanes?: number; drain?: string;
   testId: string; seconds: number; videoKbps: number; phase: Phase; frames: number;
   elapsedMs: number; encodedBytes: number; receivedBytes: number; peakAgeMs: number;
   encodedKbps?: number; receiveKbps?: number; note?: string; at: number;
@@ -42,7 +44,7 @@ export class VideoTest {
   readonly report: VideoReport;
   private cancelEncoder?: () => void;
   constructor(private client: RelayClient, seconds: number, videoKbps: number) {
-    this.report = { testId: client.sessionId, seconds, videoKbps, at: Date.now(), phase: 'waiting',
+    this.report = { lanes: client.lanes, testId: client.testId, seconds, videoKbps, at: Date.now(), phase: 'waiting',
       frames: 0, elapsedMs: 0, encodedBytes: 0, receivedBytes: 0, peakAgeMs: 0 };
   }
 
@@ -64,29 +66,42 @@ export class VideoTest {
     const loop = startLoopMonitor();
     let timer: NodeJS.Timeout | undefined;
     let timeout: NodeJS.Timeout | undefined;
+    let telemetry: NodeJS.Timeout | undefined;
+    let speed: number | undefined;
     try {
       r.phase = 'connecting';
       await this.client.connectTestVideo();
       if (r.note) return;
+      const capture = () => {
+        const stats = this.client.stats();
+        r.parsedFrames = stats.framesParsed;
+        r.skippedFrames = stats.skippedFrames;
+        r.recoveredChunks = stats.recoveredChunks;
+        r.underruns = stats.underruns;
+        r.peakLanes = stats.peakLanes;
+        return stats;
+      };
       const { cwd, args } = videoTestArgs(r.seconds, r.videoKbps);
       const child = spawn(resolveFfmpeg(), args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       this.cancelEncoder = () => child.kill('SIGKILL');
       r.phase = 'running';
       const start = performance.now();
       let last = start, bytes = 0, cpu = cpuTotals();
-      streamEvent('relay.video_test_start', { testId: r.testId, seconds: r.seconds, videoKbps: r.videoKbps });
+      streamEvent('relay.video_test_start', { lanes: r.lanes, testId: r.testId, seconds: r.seconds, videoKbps: r.videoKbps });
+      telemetry = monitorUpload(this.client, () => ({ level: r.videoKbps, speed }));
       child.stdout.on('data', (buf: Buffer) => {
         if (r.note) return;
         r.encodedBytes += buf.length;
         this.client.write(buf);
       });
       createInterface({ input: child.stderr }).on('line', line => {
+        if (line.startsWith('speed=')) speed = parseFloat(line.slice(6));
         if (!r.note && /^frame=\s*\d+$/.test(line)) r.frames = Number(line.slice(6));
       });
       const sample = () => {
         if (r.note) return;
         const now = performance.now();
-        const stats = this.client.stats();
+        const stats = capture();
         r.elapsedMs = Math.round(now - start);
         if (stats.connected) r.receivedBytes = stats.receivedBytes;
         r.encodedKbps = Math.round(8 * r.encodedBytes / Math.max(1, r.elapsedMs));
@@ -100,10 +115,13 @@ export class VideoTest {
         cpu = current;
         last = now;
         bytes = r.encodedBytes;
-        if (stats.skippedFrames) {
+        if (stats.problem || stats.dropped || stats.abandonedChunks || stats.resets) {
+          this.end('fail', stats.problem ?? 'The relay lost video during the test.');
+          this.cancelEncoder?.();
+        } else if (stats.skippedFrames) {
           this.end('fail', 'Relay reported skipped frames.');
           this.cancelEncoder?.();
-        } else if (!stats.connected || stats.queueAgeMs >= 10_000) {
+        } else if (!r.lanes && (!stats.connected || stats.queueAgeMs >= 10_000)) {
           this.end('fail', stats.connected ? 'Upload fell at least 10 seconds behind.' : 'Relay disconnected.');
           this.cancelEncoder?.();
         }
@@ -123,25 +141,33 @@ export class VideoTest {
       r.encodedKbps = Math.round(r.encodedBytes * 8 / (r.seconds * 1000));
       const duration = performance.now() - start;
       const finishAge = this.client.stats().queueAgeMs;
-      while (!r.note && this.client.connected && this.client.pendingBytes && performance.now() - start - duration < 5000) await delay(100);
+      while (!r.note && !this.client.drainResult && this.client.pendingBytes &&
+          performance.now() - start - duration < (r.lanes ? 20_000 : 5000)) await delay(100);
       clearInterval(timer);
       if (r.note) return;
       r.receivedBytes = this.client.stats().receivedBytes;
       r.receiveKbps = Math.round(r.receivedBytes * 8 / (performance.now() - start));
-      if (!this.client.connected || r.receivedBytes !== r.encodedBytes || finishAge >= 5000) {
+      if (!this.client.connected || r.receivedBytes !== r.encodedBytes || (!r.lanes && finishAge >= 5000)) {
         return this.end('fail', 'Upload fell behind or the relay did not confirm all bytes.');
       }
       if (Math.abs(duration - r.seconds * 1000) > 3000 || r.encodedKbps < r.videoKbps) {
         return this.end('incomplete', 'The source did not sustain the test rate in real time.');
       }
       await this.client.stop();
+      const final = capture();
+      r.drain = this.client.drainResult;
+      if (r.lanes && (r.peakLanes !== r.lanes || r.parsedFrames !== r.frames || r.skippedFrames ||
+          r.underruns || final.undecodableFrames || final.abandonedChunks)) {
+        return this.end('fail', 'Check the lane count, parsed frames and relay interruptions.');
+      }
       if (this.client.drainResult !== 'drained') return this.end('fail', 'Relay did not confirm the final drain.');
       const warning = r.peakAgeMs > 5000 ? 'Upload recovered after a backlog. ' : '';
       this.end('pass', warning + 'Upload and drain confirmed. Viewer playback and spare capacity are unverified.');
-    } catch {
-      this.end('incomplete', 'Could not run the test. Check the relay connection and FFmpeg.');
+    } catch (error) {
+      this.end('incomplete', error instanceof RelayError ? error.message : 'Could not run the test. Check the relay connection and FFmpeg.');
     } finally {
       clearInterval(timer);
+      clearInterval(telemetry);
       clearTimeout(timeout);
       loop.stop();
       this.cancelEncoder?.();

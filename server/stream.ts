@@ -57,6 +57,9 @@ export type DestinationStatus = {
   behind?: number;
   /** Rate accepted by the local pusher, kbit/s. */
   sendKbps?: number;
+  playedSeconds?: number;
+  restarts?: number;
+  skippedFrames?: number;
 };
 
 export type StreamStatus = {
@@ -103,6 +106,11 @@ const LEVELS: Level[] = [
   { height: 360, videoKbps: 450, audioKbps: 64 },
   { height: 360, videoKbps: 300, audioKbps: 64 },
 ];
+// v2 keeps one picture size so the relay can splice a new encoder
+// generation without tearing down either platform's RTMPS connection.
+const V2_LEVELS: Level[] = [3000, 2000, 1400, 1000, 700].map(videoKbps => ({
+  height: 720, videoKbps, audioKbps: 128,
+}));
 const TOP_LEVEL: Record<StreamQuality, number> = { '1080p': 0, '720p': 1 };
 /** What one copy needs from the upload, kbit/s: video + audio + a little for packaging. */
 function levelKbps(l: Level): number {
@@ -116,17 +124,19 @@ const UPLOAD_SHARE = 0.8;
 /** Use only an explicit upload measurement here. Leave 20% for fluctuations
  * and other traffic, dividing the remaining capacity across actual targets. */
 export function planStreamStart(quality: StreamQuality, uploadMbps: number, copies: number,
-  relayMeasurements?: readonly { videoKbps: number; encodedKbps?: number }[]) {
+  relayMeasurements?: readonly { videoKbps: number; encodedKbps?: number }[], enhanced = false) {
+  const levels = enhanced ? V2_LEVELS : LEVELS;
   const budget = uploadMbps > 0 ? uploadMbps * 1000 * UPLOAD_SHARE : Infinity;
   // Zero remains full quality for Direct. Start an unmeasured 720p relay
   // at the lowest HD profile instead of assuming it can sustain 3 Mbps.
-  const initial = relayMeasurements && !uploadMbps && quality === '720p' ? 3 : TOP_LEVEL[quality];
+  const initial = enhanced ? (uploadMbps ? 0 : 2) :
+    relayMeasurements && !uploadMbps && quality === '720p' ? 3 : TOP_LEVEL[quality];
   const cost = (l: Level) => Math.max(levelKbps(l), ...(relayMeasurements ?? [])
     .filter(r => r.videoKbps === l.videoKbps).map(r => r.encodedKbps ?? 0));
   let level = initial;
-  while (level < LEVELS.length - 1 && cost(LEVELS[level]) * copies > budget) level++;
-  const { height, videoKbps } = LEVELS[level];
-  const totalKbps = cost(LEVELS[level]) * copies;
+  while (level < levels.length - 1 && cost(levels[level]) * copies > budget) level++;
+  const { height, videoKbps } = levels[level];
+  const totalKbps = cost(levels[level]) * copies;
   return { level, copies, height, videoKbps, totalKbps, overBudget: totalKbps > budget };
 }
 
@@ -271,7 +281,23 @@ export function cpuTotals() {
   return { idle, total };
 }
 
+/** The admin preview is paused during broadcasts and path tests. Measure
+ * FFmpeg production separately from media the relay has confirmed. */
+export function monitorUpload(client: RelayClient, encoder: () => { level: number; speed?: number }) {
+  let cpu = cpuTotals(), bytes = client.encodedBytes, at = performance.now();
+  return setInterval(() => {
+    const now = performance.now(), current = cpuTotals();
+    const percent = Math.round(100 * (1 - (current.idle - cpu.idle) / Math.max(1, current.total - cpu.total)));
+    const { level, speed } = encoder();
+    client.diagnostics(level, Math.round((client.encodedBytes - bytes) * 8 / (now - at)), percent, speed);
+    cpu = current;
+    bytes = client.encodedBytes;
+    at = now;
+  }, 5000);
+}
+
 export class Streamer {
+  private telemetry?: NodeJS.Timeout;
   private on = false;
   private relay?: RelayClient;
   private drain?: { id: string; deadline: number; relay: RelayClient; force: () => void };
@@ -296,7 +322,7 @@ export class Streamer {
     let flushFailed = false;
     let finishFlush: (() => void) | undefined;
     const drain = this.drain = {
-      id: randomUUID(), deadline: Date.now() + (run ? 18_000 : 15_000), relay,
+      id: randomUUID(), deadline: Date.now() + relay.drainMs + (run ? 3000 : 0), relay,
       force: () => {
         relay.abort();
         finishFlush?.();
@@ -321,7 +347,7 @@ export class Streamer {
         });
       });
     }
-    drain.deadline = Date.now() + 15_000;
+    drain.deadline = Date.now() + relay.drainMs;
     await relay.stop();
     const stats = relay.stats();
     const result = relay.drainResult === 'immediate' ? 'immediate' :
@@ -331,6 +357,11 @@ export class Streamer {
     if (this.drain === drain) this.drain = undefined;
   }
 
+  private levels = LEVELS;
+  private initialLevel = 0;
+  private goodSince?: number;
+  private slowNotice = false;
+  private changedAt = 0;
   private relayBehind = 0;
   private relayBehindSince?: number;
   /** Best quality step for this stream (the chosen quality) and the one in use. */
@@ -345,7 +376,6 @@ export class Streamer {
   private sampledAt = 0;
   private loopMonitor?: ReturnType<typeof startLoopMonitor>;
   private cpu = { idle: 0, total: 0 };
-  private hostCpuPct?: number;
   /** Why the last encoder stopped, kept after it's gone so Admin can say what's wrong. */
   private lastEncoderError: string | undefined;
   private ffmpegCheck: { ok: boolean; version?: string; error?: string; at: number } | null = null;
@@ -407,9 +437,12 @@ export class Streamer {
     this.lastDrain = undefined;
     this.relayBehind = 0;
     this.relayBehindSince = undefined;
-    this.hostCpuPct = undefined;
-    this.topLevel = TOP_LEVEL[quality];
-    this.level = plan.level;
+    this.levels = relay?.lanes ? V2_LEVELS : LEVELS;
+    this.topLevel = relay?.lanes ? 0 : TOP_LEVEL[quality];
+    this.initialLevel = this.level = plan.level;
+    this.goodSince = undefined;
+    this.slowNotice = false;
+    this.changedAt = 0;
     this.floorWarned = false;
     this.newRecordingWanted = undefined;
     this.sourceError = undefined;
@@ -418,12 +451,22 @@ export class Streamer {
     this.sampledAt = Date.now();
     this.loopMonitor = startLoopMonitor();
     this.cpu = cpuTotals();
+    if (relay) this.telemetry = monitorUpload(relay, () => ({
+      level: this.levels[this.level].videoKbps, speed: parseFloat(this.run?.speed ?? ''),
+    }));
     this.watchdog = setInterval(() => {
       this.checkSource();
       this.checkUpload();
       if (Date.now() - this.sampledAt >= SAMPLE_MS) this.sample();
     }, 2_000);
     this.log(`on at ${plan.height}p, ${plan.videoKbps} kbps ${relay ? 'to relay' : 'per destination'}`);
+  }
+
+  // V1 fallback is selected only once, before the first platform is opened.
+  useLegacyPlan(quality: StreamQuality, plan: ReturnType<typeof planStreamStart>) {
+    this.levels = LEVELS;
+    this.topLevel = TOP_LEVEL[quality];
+    this.initialLevel = this.level = plan.level;
   }
 
   stop() {
@@ -474,7 +517,7 @@ export class Streamer {
    * the job and keeps it while it checks in; others are told to wait.
    */
   claimSource(client: string): boolean {
-    if (!this.on || !client) return false;
+    if (!this.on || !client || (this.relay?.lanes && !this.relay.negotiationComplete)) return false;
     const now = Date.now();
     if (!this.lease || this.lease.until < now || this.lease.client === client) {
       this.lease = { client, until: now + SOURCE_LEASE_MS };
@@ -550,19 +593,6 @@ export class Streamer {
     return { ok: true };
   }
 
-  /** Shed optional preview work before changing anything about the broadcast. */
-  previewShouldSlow(): boolean {
-    // FFmpeg's average speed includes probing the input during startup.
-    const run = this.run;
-    if (run && Date.now() - run.startedAt >= 12_000 && parseFloat(run.speed ?? '') < 0.95) return true;
-    if ((this.hostCpuPct ?? 0) >= 85) return true;
-    // The camera preview stays on this PC. A remote relay reconnect or
-    // Internet backlog cannot be relieved by dropping local preview frames.
-    if (this.relay) return false;
-    if (this.newRecordingWanted) return true;
-    return [...this.pushers.values()].some((p) => (p.behind ?? 0) >= SATURATED_S || p.status.state === 'retrying');
-  }
-
   status(): StreamStatus {
     const now = Date.now();
     const ago = this.lastChunkAt ? (now - this.lastChunkAt) / 1000 : null;
@@ -590,11 +620,11 @@ export class Streamer {
       },
       quality: this.on
         ? {
-            height: LEVELS[this.level].height,
-            videoKbps: LEVELS[this.level].videoKbps,
+            height: this.levels[this.level].height,
+            videoKbps: this.levels[this.level].videoKbps,
             reduced: this.level > this.topLevel,
             changing: !!this.newRecordingWanted,
-            floor: this.level === LEVELS.length - 1,
+            floor: this.level === this.levels.length - 1,
           }
         : undefined,
       relay: this.relay && {
@@ -626,6 +656,7 @@ export class Streamer {
     const status = this.status();
     const destinations = this.relay ? status.destinations.map(d => ({
       platform: d.id, state: d.state, muxKbps: d.sendKbps, behindSeconds: d.behind,
+      playedSeconds: d.playedSeconds, restarts: d.restarts, skippedFrames: d.skippedFrames,
     })) : [...this.pushers.values()].map((p) => {
       const span = now - p.sampledAt;
       const output = p.proc && p.muxedBytes !== undefined && span > 0
@@ -643,12 +674,12 @@ export class Streamer {
         mediaMs: p.proc ? Math.round(p.outputTime / 1000) : undefined,
       };
     });
-    this.hostCpuPct = total > 0 ? Math.round(100 * (1 - (cpu.idle - this.cpu.idle) / total)) : undefined;
+    const hostCpuPct = total > 0 ? Math.round(100 * (1 - (cpu.idle - this.cpu.idle) / total)) : undefined;
     streamEvent('sample', {
       ms,
       ...this.loopMonitor?.sample(),
       relay: status.relay,
-      hostCpuPct: this.hostCpuPct,
+      hostCpuPct,
       freeMB: Math.round(os.freemem() / 1048576),
       receiving: status.receiving,
       lastChunkAgo: status.lastChunkAgo,
@@ -658,7 +689,7 @@ export class Streamer {
       encoderFps: run?.fps, speed: run?.speed ? parseFloat(run.speed) : undefined,
       droppedFrames: run?.droppedFrames, duplicateFrames: run?.duplicateFrames,
       encodedKbps: run ? Math.round(8 * (run.outBytes - run.sampledOutBytes) / ms) : 0,
-      height: LEVELS[this.level].height, targetKbps: LEVELS[this.level].videoKbps,
+      height: this.levels[this.level].height, targetKbps: this.levels[this.level].videoKbps,
       destinations,
     });
     if (run) {
@@ -725,6 +756,42 @@ export class Streamer {
     }
   }
 
+  private adaptV2(now: number, stats: ReturnType<RelayClient['stats']>) {
+    const previous = this.relayBehind;
+    this.relayBehind = stats.queueAgeMs / 1000;
+    // tooSlow is latched for a minute. Treat each warning as a single
+    // signal, then use only continued queue growth for further reductions.
+    const warning = stats.tooSlow && !this.slowNotice;
+    const growing = this.relayBehind >= 2 && this.relayBehind > previous;
+    if (!growing) this.relayBehindSince = undefined;
+    else this.relayBehindSince ??= now;
+    const steady = stats.connected && !stats.tooSlow && !stats.recentlyDropped &&
+      this.relayBehind < 1 && (stats.reserveMs ?? 0) >= 18_000 && (stats.pace ?? 0) >= 0.98;
+    if (steady) this.goodSince ??= now;
+    else this.goodSince = undefined;
+    if (this.newRecordingWanted || !stats.connected || !stats.lanes || now - this.changedAt < 10_000) return;
+    this.slowNotice = stats.tooSlow;
+    const lower = warning || (this.relayBehind >= 5 && now - (this.relayBehindSince ?? now) >= 6000);
+    const raise = this.goodSince !== undefined && now - this.goodSince >= 180_000;
+    if (lower && this.level === this.levels.length - 1) {
+      if (!this.floorWarned) streamEvent('quality.floor', { relay: true, behindSeconds: this.relayBehind });
+      this.floorWarned = true;
+      return;
+    }
+    if (!lower && (!raise || this.level <= this.initialLevel)) return;
+    this.sample();
+    this.level += lower ? 1 : -1;
+    this.goodSince = this.relayBehindSince = undefined;
+    this.changedAt = now;
+    this.floorWarned = false;
+    this.newRecordingWanted = lower ? 'reducing relay bitrate' : 'restoring relay bitrate';
+    const targetKbps = this.levels[this.level].videoKbps;
+    streamEvent(lower ? 'quality.reduced' : 'quality.restored', {
+      protocol: 2, height: 720, targetKbps, behindSeconds: this.relayBehind, tooSlow: stats.tooSlow,
+    });
+    this.log(this.newRecordingWanted + ' to 720p at ' + targetKbps + ' kbps');
+  }
+
   /** Check for blocked pushers and sustained backpressure every two seconds. */
   private checkUpload() {
     const run = this.run;
@@ -733,7 +800,8 @@ export class Streamer {
     run.samples.push({ at: now, bytes: run.outBytes });
     trimSamples(run.samples, now);
     const made = rateOf(run.samples.map((x) => ({ at: x.at, n: x.bytes })));
-    const nominal = (levelKbps(LEVELS[this.level]) * 1000) / 8;
+    const nominal = (levelKbps(this.levels[this.level]) * 1000) / 8;
+    if (this.relay?.enhanced) return this.adaptV2(now, this.relay.stats());
     if (this.relay) {
       // Only bytes not yet received by the relay count. Its intentional buffer
       // and a single platform's output backlog must not reduce both streams.
@@ -756,7 +824,7 @@ export class Streamer {
           this.level = repeatedLoss
             ? Math.min(this.level + 2, LEVELS.length - 1)
             : relayBacklogLevel(this.level, receiveKbps);
-          const q = LEVELS[this.level];
+          const q = this.levels[this.level];
           this.newRecordingWanted = 'lowering the quality to fit the relay upload';
           streamEvent('quality.reduced', { ...pressure, height: q.height, targetKbps: q.videoKbps });
           const reason = repeatedLoss ? 'relay repeatedly disconnected with video queued' : `relay upload ${behindSeconds}s behind`;
@@ -882,7 +950,7 @@ export class Streamer {
       p.retryTimer = null;
       p.status = { ...p.status, state: 'idle', message: undefined, liveSince: undefined };
     }
-    const q = LEVELS[this.level];
+    const q = this.levels[this.level];
     const kbps = q.videoKbps;
     const args = [
       '-hide_banner',
@@ -1153,6 +1221,7 @@ export class Streamer {
     const drain = this.relay ? this.finishRelay(this.relay, this.run) : undefined;
     this.relay = undefined;
     this.lease = null;
+    clearInterval(this.telemetry);
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = null;
     this.stopEncoder();

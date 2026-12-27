@@ -70,7 +70,6 @@ import {
   nextPreview,
   previewProblem,
   previewStatus,
-  previewWanted,
   wantPreview,
 } from './stream-preview';
 import { checkYoutubeAccess, testYoutubeConnection, youtubeAuthUrl, youtubeDisconnect, YoutubeError, youtubeFinishAuth } from './youtube';
@@ -95,6 +94,7 @@ app.get('/api/settings/public', (_req, res) => {
     masjidalPassword,
     adminPinHash,
     streamMode,
+    streamRelayV2,
     streamUploadMbps,
     streamYoutubeKey,
     streamFacebookKey,
@@ -199,6 +199,10 @@ function sanitizePlace(raw: unknown): OverlayPlace | null {
   return { x: r(x, 0, 1), y: r(y, 0, 1), scale: r(scale, 0.5, 2) };
 }
 
+function previewPaused() {
+  return streamer.isOn() || relayDraining() || relayTestActive();
+}
+
 // Every display polls this; the one on the display PC sends the video while it says so.
 app.get('/api/stream/state', (req, res) => {
   const local = fromThisPc(req);
@@ -208,10 +212,11 @@ app.get('/api/stream/state', (req, res) => {
   // A preview tab or a second display tab on the PC waits while another one sends.
   const isSource = on && local && streamer.claimSource(client);
   // Admin is looking at the preview: this display (the one on the PC) sends pictures.
-  const preview = local && (on ? isSource && previewWanted() : claimPreview(client));
-  const previewSlow = preview && on && streamer.previewShouldSlow();
+  const preview = local && !previewPaused() && claimPreview(client);
   const settings = on || preview ? getSettings() : null;
-  res.json({ on, isSource, preview, previewSlow, quality: settings?.streamQuality, overlay: settings ? streamOverlay(settings) : null });
+  const use720p = on && settings?.streamMode === 'relay' && settings.streamRelayV2 && streamer.status().relay?.protocol === 2;
+  res.json({ on, isSource, preview, quality: use720p ? '720p' : settings?.streamQuality,
+    overlay: settings ? streamOverlay(settings) : null });
 });
 
 app.post(
@@ -222,6 +227,7 @@ app.post(
       res.status(403).json({ error: 'only the display on this PC can send a preview' });
       return;
     }
+    if (previewPaused()) return res.json({ ok: true });
     const problem = req.header('x-preview-problem');
     if (problem) {
       previewProblem(decodeURIComponent(problem));
@@ -654,6 +660,16 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     }
     body[key] = v;
   }
+  if (body.streamRelayV2 !== undefined) {
+    if (typeof body.streamRelayV2 !== 'boolean') {
+      res.status(400).json({ error: 'Select a valid relay protocol.' });
+      return;
+    }
+    if (body.streamRelayV2 !== getSettings().streamRelayV2 && previewPaused()) {
+      res.status(409).json({ error: 'Wait for the stream or test to finish before changing protocol.' });
+      return;
+    }
+  }
   if (body.streamMode !== undefined) {
     if (body.streamMode !== 'direct' && body.streamMode !== 'relay') {
       res.status(400).json({ error: 'streamMode must be direct or relay' });
@@ -881,7 +897,7 @@ app.delete('/api/admin/stream/relay', requireAdmin, (_req, res) => {
 
 app.post('/api/admin/stream/relay/video-test', requireAdmin, (req, res) => {
   try {
-    startVideoTest(req.body?.seconds, req.body?.videoKbps);
+    startVideoTest(req.body?.seconds, req.body?.videoKbps, req.body?.lanes);
     res.status(202).json({ scheduled: true });
   } catch (error) {
     if (!(error instanceof RelayError)) throw error;
@@ -926,6 +942,7 @@ app.post('/api/admin/stream/check/:platform', requireAdmin, async (req, res) => 
 
 /** The preview's status; asking keeps the display sending pictures. */
 app.get('/api/admin/stream/preview', requireAdmin, (_req, res) => {
+  if (previewPaused()) return res.json({});
   wantPreview();
   res.json(previewStatus());
 });
@@ -933,6 +950,7 @@ app.get('/api/admin/stream/preview', requireAdmin, (_req, res) => {
 app.get('/api/admin/stream/preview.jpg', requireAdmin, (req, res) => {
   const after = Number(req.query.after);
   res.set('Cache-Control', 'private, no-store');
+  if (previewPaused()) return res.status(204).end();
   const cancel = nextPreview(after, (frame) => {
     if (!frame) return res.status(after ? 204 : 404).end();
     res.set('X-Preview-At', String(frame.at)).type('image/jpeg').end(frame.jpeg);
