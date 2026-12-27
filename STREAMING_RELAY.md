@@ -52,6 +52,8 @@ A probe checks authorization, protocol and service readiness. Allocate no output
 
 The optional **Test relay upload** action uses a temporary start with an empty destination list. It sends MPEG-TS null packets (PID 8191) for 12 seconds and uses the regular receive counters. No platform connections or decoding are needed. A real start can preempt the test with the same session ID.
 
+**720p video upload test** uses the same v1 start, with the test ID as `sessionId` and no destinations throughout. It sends H.264/AAC MPEG-TS at 30 fps for 180 or 1800 seconds. Look for frames 0–5399 or 0–53999. The PC checks the final byte count and requires `stopped`. A disconnect ends the test. Manual, scheduled and website streams may cancel it at any point. Keep the test ID in diagnostics without logging any keys.
+
 ### 2. Destination snapshots
 
 After `ready`, the PC sends the **entire desired list** whenever it changes. An empty list is normal while the PC contacts both platforms. Either one may be ready first. Examples use dummy keys.
@@ -100,9 +102,15 @@ Send a full status **every second**, including while waiting for targets, buffer
 
 The PC measures its own upload backlog from acknowledgements. Counting only forwarded data would make the buffer look like upload congestion. A silent socket, invalid report, stalled acknowledgements or excessive pending bytes can cause a reconnect. The PC retries an established session after 1, 2, 4, 8 and up to 15 seconds. It sends a new start with the same session ID and the current target list. The latest authenticated connection for that session supersedes the old one. Fence old close handlers, clear stale buffers, and reset the receive counter to zero on each new socket. The PC drops video during disconnection and never automatically switches to Direct.
 
+The PC also accepts optional nonnegative integer `reserveMs`, `framesParsed` and `skippedFrames` in status. If unavailable, they stay unknown. The eight-second target is a configuration value. Only the relay can report its actual media reserve. Keep skip counts in frames separate from counts of skip events.
+
+The local queue has a 128 KiB write window (plus the last write), an 8 MiB pending byte limit and a 30-second age limit. `queueAgeMs` measures the age of the oldest unconfirmed encoder chunk, including status reporting latency. `relay.unconfirmed` logs the affected chunk range at disconnection. `relay.skipped` counts bytes discarded while offline. Neither identifies viewer frames. The PC preserves media and reset order through a quality change. A v1 reset still clears the relay timeline.
+
+Only v1 is enabled. The PC has local sequence tracking and a replay queue for testing, but reconnects discard old data until a resumable wire format, session lifetime, timestamp handling and drain contract are agreed and verified in staging. Never replay legacy payloads across v1 sockets.
+
 ### 5. Stop and cleanup
 
-On `{"type":"stop"}`, finish queued video at playback speed, close the outputs and respond `{"type":"stopped"}` before closing. Keep reporting status while draining. ManarahScreen waits up to 15 seconds before ending platform broadcasts. If the socket disappears unexpectedly, close its outputs, release credentials and buffers, and allow an immediate reconnect. Clean up child processes on every exit path. An interrupted connection can lose the buffered tail.
+On `{"type":"stop"}`, finish queued video at playback speed, close the outputs and respond `{"type":"stopped"}` before closing. Keep reporting status while draining. ManarahScreen allows up to three seconds for local encoder output to finish, then waits up to 15 seconds for relay confirmation before ending platform broadcasts. An operator can explicitly end the current drain early. If the socket disappears unexpectedly, close its outputs, release credentials and buffers, and allow an immediate reconnect. Clean up child processes on every exit path. An interrupted connection can lose the buffered tail.
 
 Count incoming media or control traffic as proof of life alongside pongs. A pong can wait behind queued video. Closing a busy socket for a late pong can repeatedly interrupt the initial buffer fill. A PC dropping a sustained backlog can also reconnect to start fresh at a lower bitrate. In that case the new socket starts with `start` and the current destinations, without a `reset` on the old socket.
 

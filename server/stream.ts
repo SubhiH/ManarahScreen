@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import { RelayClient } from './relay';
@@ -114,11 +115,18 @@ function levelForBudget(level: number, budgetKbps: number) {
 const UPLOAD_SHARE = 0.8;
 /** Use only an explicit upload measurement here. Leave 20% for fluctuations
  * and other traffic, dividing the remaining capacity across actual targets. */
-export function planStreamStart(quality: StreamQuality, uploadMbps: number, copies: number) {
+export function planStreamStart(quality: StreamQuality, uploadMbps: number, copies: number,
+  relayMeasurements?: readonly { videoKbps: number; encodedKbps?: number }[]) {
   const budget = uploadMbps > 0 ? uploadMbps * 1000 * UPLOAD_SHARE : Infinity;
-  const level = levelForBudget(TOP_LEVEL[quality], budget / copies);
+  // Zero remains full quality for Direct. Start an unmeasured 720p relay
+  // at the lowest HD profile instead of assuming it can sustain 3 Mbps.
+  const initial = relayMeasurements && !uploadMbps && quality === '720p' ? 3 : TOP_LEVEL[quality];
+  const cost = (l: Level) => Math.max(levelKbps(l), ...(relayMeasurements ?? [])
+    .filter(r => r.videoKbps === l.videoKbps).map(r => r.encodedKbps ?? 0));
+  let level = initial;
+  while (level < LEVELS.length - 1 && cost(LEVELS[level]) * copies > budget) level++;
   const { height, videoKbps } = LEVELS[level];
-  const totalKbps = levelKbps(LEVELS[level]) * copies;
+  const totalKbps = cost(LEVELS[level]) * copies;
   return { level, copies, height, videoKbps, totalKbps, overBudget: totalKbps > budget };
 }
 
@@ -228,6 +236,7 @@ type Pusher = {
 };
 
 type Run = {
+  flushingTo?: RelayClient;
   session: string;
   nextSeq: number;
   silentAudio: boolean;
@@ -252,7 +261,7 @@ type Run = {
   duplicateFrames?: number;
 };
 
-function cpuTotals() {
+export function cpuTotals() {
   let idle = 0;
   let total = 0;
   for (const { times } of os.cpus()) {
@@ -265,6 +274,63 @@ function cpuTotals() {
 export class Streamer {
   private on = false;
   private relay?: RelayClient;
+  private drain?: { id: string; deadline: number; relay: RelayClient; force: () => void };
+  private lastDrain?: { at: number; result: string; interruptions: number };
+
+  drainStatus() {
+    const d = this.drain;
+    return d ? { id: d.id, remainingMs: Math.max(0, d.deadline - Date.now()), pendingBytes: d.relay.pendingBytes } : undefined;
+  }
+
+  drainResult() { return this.lastDrain; }
+
+  finishImmediately(id: string) {
+    if (!this.drain || this.drain.id !== id) return false;
+    this.drain.force();
+    return true;
+  }
+
+  private async finishRelay(relay: RelayClient, run: Run | null) {
+    // Keep the old encoder paired with its own socket through stdout EOF.
+    // No further display chunks can enter this run after stopAll().
+    let flushFailed = false;
+    let finishFlush: (() => void) | undefined;
+    const drain = this.drain = {
+      id: randomUUID(), deadline: Date.now() + (run ? 18_000 : 15_000), relay,
+      force: () => {
+        relay.abort();
+        finishFlush?.();
+      },
+    };
+    if (run) {
+      run.flushingTo = relay;
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(() => {
+          flushFailed = true;
+          finishFlush?.();
+        }, 3000);
+        finishFlush = () => {
+          clearTimeout(timer);
+          run.flushingTo = undefined;
+          finishFlush = undefined;
+          resolve();
+        };
+        run.encoder.once('close', code => {
+          if (code !== 0) flushFailed = true;
+          finishFlush?.();
+        });
+      });
+    }
+    drain.deadline = Date.now() + 15_000;
+    await relay.stop();
+    const stats = relay.stats();
+    const result = relay.drainResult === 'immediate' ? 'immediate' :
+      flushFailed ? 'encoder_incomplete' : relay.drainResult ?? 'interrupted';
+    this.lastDrain = { at: Date.now(), result, interruptions: stats.disconnects + stats.resets };
+    streamEvent('relay.drain', { ...this.lastDrain, lostBytes: stats.lostBytes });
+    if (this.drain === drain) this.drain = undefined;
+  }
+
   private relayBehind = 0;
   private relayBehindSince?: number;
   /** Best quality step for this stream (the chosen quality) and the one in use. */
@@ -338,6 +404,7 @@ export class Streamer {
     this.stopAll();
     this.on = true;
     this.relay = relay;
+    this.lastDrain = undefined;
     this.relayBehind = 0;
     this.relayBehindSince = undefined;
     this.hostCpuPct = undefined;
@@ -670,17 +737,19 @@ export class Streamer {
     if (this.relay) {
       // Only bytes not yet received by the relay count. Its intentional buffer
       // and a single platform's output backlog must not reduce both streams.
-      this.relayBehind = this.relay.pendingBytes / Math.max(made ?? nominal, nominal / 4);
+      // The oldest unconfirmed chunk is a better limit across bitrate changes
+      // than dividing the entire queue by the new, lower encoding rate.
+      this.relayBehind = this.relay.stats().queueAgeMs / 1000;
       if (this.relayBehind < SATURATED_S) this.relayBehindSince = undefined;
       else this.relayBehindSince ??= now;
       const repeatedLoss = this.relay.recovery.takeReduction();
-      const sustained = this.relayBehind >= BEHIND_LIMIT_S && now - (this.relayBehindSince ?? now) >= SUSTAINED_MS;
+      const sustained = this.relayBehind >= 10 && now - (this.relayBehindSince ?? now) >= 10_000;
       if (!this.newRecordingWanted && (repeatedLoss || sustained)) {
         const behindSeconds = Math.round(this.relayBehind);
         const cause = repeatedLoss ? 'repeated_disconnects' : 'backlog';
         const receiveKbps = repeatedLoss ? undefined : this.relay.sustainedReceiveKbps;
         // Give a recovering connection time to drain the queue.
-        if (receiveKbps && made && receiveKbps * 1000 / 8 > made && this.relayBehind < FLOOR_BACKLOG_S) return;
+        if (receiveKbps && receiveKbps * 1000 / 8 >= (made ?? nominal) && this.relayBehind < 25) return;
         const pressure = { relay: true, cause, behindSeconds, receiveKbps };
         if (this.level < LEVELS.length - 1) {
           this.sample();
@@ -699,9 +768,9 @@ export class Streamer {
           }
           this.relay.recovery.reset();
           this.relayBehindSince = undefined;
-          // After a disconnect the old queue is already gone. Keep the new socket.
-          if (sustained) this.relay.discardBacklog();
-        } else if (this.relayBehind >= FLOOR_BACKLOG_S) {
+          // Keep the socket. The ordered v1 reset follows queued media.
+          // Reconnecting here also destroys both destinations and the reserve.
+        } else if (this.relayBehind >= 25) {
           streamEvent('relay.backlog', pressure);
           this.relay.discardBacklog();
         } else if (!this.floorWarned) {
@@ -872,7 +941,10 @@ export class Streamer {
     encoder.stdout.on('data', (buf: Buffer) => {
       // A stopped encoder still flushes its last output; it must not reach
       // the platforms mixed into the next recording.
-      if (this.run !== run) return;
+      if (this.run !== run) {
+        run.flushingTo?.write(buf);
+        return;
+      }
       this.lastEncoderError = undefined;
       if (!run.outBytes) streamEvent('encoder.first_output', { ms: Date.now() - run.startedAt });
       run.outBytes += buf.length;
@@ -1078,7 +1150,7 @@ export class Streamer {
     this.on = false;
     this.loopMonitor?.stop();
     this.loopMonitor = undefined;
-    const drain = this.relay?.stop();
+    const drain = this.relay ? this.finishRelay(this.relay, this.run) : undefined;
     this.relay = undefined;
     this.lease = null;
     if (this.watchdog) clearInterval(this.watchdog);

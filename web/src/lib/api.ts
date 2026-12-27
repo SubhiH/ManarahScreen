@@ -159,6 +159,10 @@ export const api = {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ delayed: mode === 'delayed' }),
     }),
+  adminVideoTest: (settings: { seconds: number; videoKbps: number } | null) =>
+    j('/api/admin/stream/relay/video-test', settings ? {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings),
+    } : { method: 'DELETE' }),
   adminRemoveRelay: () => j<{ ok: true }>('/api/admin/stream/relay', { method: 'DELETE' }),
   adminCheckStreamConnection: (platform: 'youtube' | 'facebook' | 'relay') =>
     j<{ message: string; checkedAt: number }>(`/api/admin/stream/check/${platform}`, { method: 'POST' }),
@@ -174,6 +178,9 @@ export const api = {
       sound?: { level: number; quietFor: number };
     }>('/api/admin/stream/preview'),
   adminStreamStart: () => j<StreamStatus>('/api/admin/stream/start', { method: 'POST' }),
+  adminFinishImmediately: (drainId: string) => j<StreamStatus>('/api/admin/stream/stop-now', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ drainId, confirmed: true }),
+  }),
   adminStreamStop: () => j<StreamStatus>('/api/admin/stream/stop', { method: 'POST' }),
   adminStreamTitle: (title: string, subtitle: string) =>
     j<StreamStatus & { warning?: string }>('/api/admin/stream/title', {

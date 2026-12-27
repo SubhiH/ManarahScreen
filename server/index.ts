@@ -59,6 +59,8 @@ import {
   relayTestActive,
   streamOverview,
   testRelayUpload,
+  startVideoTest,
+  cancelVideoTest,
   tickStreamSchedule,
 } from './stream-control';
 import { sanitizeStreamSchedule, STREAM_SUBTITLE_MAX, STREAM_TITLE_MAX } from './stream-schedule';
@@ -877,6 +879,21 @@ app.delete('/api/admin/stream/relay', requireAdmin, (_req, res) => {
   res.json({ ok: true });
 });
 
+app.post('/api/admin/stream/relay/video-test', requireAdmin, (req, res) => {
+  try {
+    startVideoTest(req.body?.seconds, req.body?.videoKbps);
+    res.status(202).json({ scheduled: true });
+  } catch (error) {
+    if (!(error instanceof RelayError)) throw error;
+    res.status(400).json({ error: error.message });
+  }
+});
+
+app.delete('/api/admin/stream/relay/video-test', requireAdmin, (_req, res) => {
+  cancelVideoTest();
+  res.json({ ok: true });
+});
+
 app.post('/api/admin/stream/relay/upload-test', requireAdmin, async (req, res) => {
   try {
     const pending = testRelayUpload(req.body?.delayed === true);
@@ -936,6 +953,14 @@ app.post('/api/admin/stream/start', requireAdmin, async (_req, res) => {
 // Start / stop / schedule requests from the masjid website: is the check-in working, and what came in.
 app.get('/api/admin/website-stream', requireAdmin, (_req, res) => {
   res.json(websiteStreamStatus());
+});
+
+app.post('/api/admin/stream/stop-now', requireAdmin, (req, res) => {
+  if (req.body?.confirmed !== true || !streamer.finishImmediately(req.body?.drainId)) {
+    res.status(409).json({ error: 'That stream is no longer finishing.' });
+    return;
+  }
+  res.json(streamOverview());
 });
 
 app.post('/api/admin/stream/stop', requireAdmin, (_req, res) => {

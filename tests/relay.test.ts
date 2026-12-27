@@ -7,6 +7,8 @@ import { WebSocketServer } from 'ws';
 import { RelayClient, RelayRecovery, relayConfig, relayReceiveRate } from '../server/relay';
 import { parseRelayPaste } from '../web/src/lib/relayPaste';
 import { planStreamStart, relayBacklogLevel, Streamer } from '../server/stream';
+import { RelayQueue } from '../server/relay-queue';
+import { VideoTest } from '../server/relay-test';
 import { startLoopMonitor } from '../server/stream-log';
 
 const key = 'test-only'.repeat(5);
@@ -239,4 +241,135 @@ test('one upload, independent reports, fresh reconnect, reset and bounded stop',
   last.send(JSON.stringify({ type: 'stopped' }));
   await drain;
   assert.equal(streamer.isOn(), false);
+});
+
+test('relay starts at a measured HD rate with room for packaging, leaving Direct unchanged', () => {
+  assert.equal(planStreamStart('720p', 0, 1).videoKbps, 3000);
+  assert.equal(planStreamStart('720p', 0, 1, []).videoKbps, 1400);
+  for (const [mbps, expected] of [[2.06, 1000], [2.07, 1400], [2.88, 2000], [4.23, 3000]]) {
+    assert.equal(planStreamStart('720p', mbps, 1, []).videoKbps, expected);
+  }
+  assert.equal(planStreamStart('720p', 2.11, 1, [{ videoKbps: 1400, encodedKbps: 1720 }]).height, 540);
+  assert.ok(planStreamStart('720p', 0.255, 1, []).overBudget);
+});
+
+test('ordered bounded queue tracks partial receipts, generation, gaps and contiguous replay', () => {
+  const q = new RelayQueue();
+  q.record();
+  assert.equal(q.append(Buffer.alloc(64), 100), true);
+  q.control('reset');
+  q.record();
+  assert.equal(q.append(Buffer.alloc(16), 120), true);
+  assert.throws(() => q.receipt(1));
+  const first = q.take();
+  assert.ok(first && typeof first !== 'string' && first.seq === 1 && first.generation === 1);
+  assert.equal(q.take(), 'reset');
+  assert.throws(() => q.resumeAfter(2)); // queued but not submitted
+  const second = q.take();
+  assert.ok(second && typeof second !== 'string' && second.generation === 2);
+  q.receipt(20);
+  assert.equal(q.age(150), 50);
+  assert.equal(q.pending, 60);
+  q.resumeAfter(1);
+  assert.equal(q.pending, 16);
+  assert.equal(q.age(150), 30);
+  assert.throws(() => q.resumeAfter(0));
+  assert.throws(() => q.receipt(63));
+  assert.equal(q.take(), second);
+  assert.equal(q.take(), undefined);
+  assert.equal(q.append(Buffer.alloc(1), 30120), false);
+  assert.deepEqual(q.abandon(200), { firstSeq: 2, lastSeq: 2, pendingBytes: 16, ageMs: 80 });
+  assert.equal(q.take(), undefined);
+  assert.equal(q.pending, 0);
+  assert.equal(q.append(Buffer.alloc(8 * 1024 * 1024 + 1), 201), false);
+  q.append(Buffer.alloc(1), 202);
+  const next = q.take();
+  assert.ok(next && typeof next !== 'string' && next.seq === 3);
+});
+
+test('a normal stop queues the tail before stop, and an immediate stop requires the active drain ID', async t => {
+  const { client, controls, media } = await fixture(t);
+  const streamer = new Streamer({ log: () => {} });
+  streamer.start('720p', planStreamStart('720p', 0, 1), client);
+  await client.connect();
+  streamer.setDestination({ id: 'youtube', label: 'test', url: 'rtmps://youtube.example/live', key: 'test' });
+  for (let i = 0; i < 16; i++) client.write(Buffer.alloc(65536, i));
+  const drain = streamer.stop();
+  await until(() => controls.at(-1)?.type === 'stop');
+  assert.deepEqual(media.map(buf => buf[0]), Array.from({ length: 16 }, (_, i) => i));
+  const id = streamer.drainStatus()!.id;
+  assert.equal(streamer.finishImmediately('stale'), false);
+  assert.equal(streamer.finishImmediately(id), true);
+  await drain;
+  assert.equal(streamer.drainResult()?.result, 'immediate');
+  assert.equal(streamer.finishImmediately(id), false);
+});
+
+test('numbered video test cannot add a platform and cancellation is incomplete', async t => {
+  const { client, controls } = await fixture(t);
+  const trial = new VideoTest(client, 1800, 1400);
+  const running = trial.run();
+  await until(() => controls.at(-1)?.type === 'destinations');
+  assert.deepEqual(controls.at(-1).destinations, []);
+  assert.throws(() => client.updateTargets([{ id: 'youtube', url: 'placeholder' }]));
+  trial.cancel('Scheduled start');
+  await running;
+  assert.equal(trial.report.phase, 'incomplete');
+  assert.equal(trial.report.note, 'Scheduled start');
+  assert.equal(controls.length, 2);
+});
+
+test('short real FFmpeg run checks frame count and every byte before drain without publishing', async t => {
+  const { client, controls, media, server } = await fixture(t);
+  const trial = new VideoTest(client, 3, 1400);
+  const timer = setInterval(() => {
+    for (const socket of server.clients) {
+      if (socket.readyState !== socket.OPEN || !media.length) continue;
+      const status = { type: 'status', receivedBytes: media.reduce((sum, b) => sum + b.length, 0), destinations: [] };
+      socket.send(JSON.stringify(controls.at(-1)?.type === 'stop' ? { type: 'stopped' } : status));
+    }
+  }, 100);
+  t.after(() => clearInterval(timer));
+  await trial.run();
+  assert.equal(trial.report.phase, 'pass', JSON.stringify(trial.report));
+  assert.equal(trial.report.frames, 90);
+  assert.equal(trial.report.receivedBytes, trial.report.encodedBytes);
+  assert.deepEqual(controls[1].destinations, []);
+  assert.equal(controls.at(-1).type, 'stop');
+  assert.equal(media[0][0], 0x47);
+});
+
+test('reserve and frame metrics require explicit numeric reports, a byte receipt alone is insufficient', async t => {
+  const { client, server } = await fixture(t);
+  await client.connect();
+  const socket = [...server.clients][0];
+  const status = { type: 'status', receivedBytes: 0, destinations: [] };
+  assert.equal(client.stats().reserveMs, undefined);
+  socket.send(JSON.stringify({ ...status, reserveMs: 7000, framesParsed: 210, skippedFrames: 0 }));
+  await until(() => client.stats().framesParsed === 210);
+  assert.equal(client.stats().reserveMs, 7000);
+  assert.equal(client.stats().skippedFrames, 0);
+  socket.send(JSON.stringify({ ...status, reserveMs: 'untrusted', skippedFrames: -1 }));
+  await until(() => client.stats().framesParsed === undefined);
+  assert.equal(client.stats().reserveMs, undefined);
+  assert.equal(client.stats().skippedFrames, undefined);
+});
+
+test('legacy disconnect reports the unconfirmed range and never replays old media', async t => {
+  const { client, server, media } = await fixture(t);
+  await client.connect();
+  client.updateTargets([{ id: 'youtube', url: 'placeholder' }]);
+  client.write(Buffer.alloc(188));
+  await until(() => media.length === 1);
+  [...server.clients][0].terminate();
+  await until(() => !client.connected);
+  const stats = client.stats();
+  assert.equal(stats.lastGap?.firstSeq, 1);
+  assert.equal(stats.lastGap?.lastSeq, 1);
+  assert.equal(stats.lastGap?.pendingBytes, 188);
+  assert.equal(stats.acknowledgedChunk, undefined);
+  client.write(Buffer.alloc(376));
+  await until(() => client.connected);
+  assert.equal(client.stats().lostBytes, 376);
+  assert.equal(media.length, 1);
 });

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import type { DestinationId, DestinationStatus } from './stream';
+import { RelayQueue } from './relay-queue';
 import { streamEvent } from './stream-log';
 
 // See STREAMING_RELAY.md. Always validate a complete pair from the same source.
@@ -22,10 +23,14 @@ export function relayConfig(settings?: { origin: string; key: string }): Config 
 export class RelayError extends Error {}
 
 const TIMEOUT = 10_000;
-const MAX_PENDING = 8 * 1024 * 1024;
+const WRITE_WINDOW = 128 * 1024;
 const states = ['connecting', 'live', 'retrying', 'error'] as const;
 type Output = { state: typeof states[number]; liveSince?: number; sendKbps?: number; behind?: number };
 type Target = { id: DestinationId; url: string };
+
+function counter(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
 
 type Receipt = { at: number; bytes: number };
 
@@ -50,7 +55,7 @@ export async function testRelayConnection(config: Config) {
   const probe = new RelayClient(config);
   try {
     await probe.connect(true);
-    return 'Relay accepted the connection. No video sent.';
+    return 'Relay v1 connected. 8-second target, no reconnect replay. No video sent.';
   } finally {
     void probe.stop();
   }
@@ -96,11 +101,30 @@ export class RelayClient {
   private backoff = 1000;
   private targets: Target[] = [];
   private outputs = new Map<DestinationId, Output>();
-  private sent = 0;
-  private received = 0;
+  private queue = new RelayQueue();
+  private writing = 0;
+  private videoTest = false;
+  private reserveMs?: number;
+  private skippedFrames?: number;
+  private framesParsed?: number;
+  private lostBytes = 0;
+  private lastGap?: { at: number; ageMs: number; pendingBytes: number; firstSeq?: number; lastSeq?: number };
+  private gapStart?: number;
+  private gapBytes = 0;
+  private resets = 0;
+  private get sent() { return this.queue.sent; }
+  private get received() { return this.queue.received; }
+  private outcome?: 'drained' | 'timeout' | 'interrupted' | 'immediate' | 'empty';
+  get drainResult() { return this.outcome; }
+  async connectTestVideo() {
+    this.videoTest = true;
+    this.targets = [];
+    await this.connect();
+  }
   private lastProgress = 0;
   private firstMediaAt = 0;
   private rateSamples: Receipt[] = [];
+  private longSamples: Receipt[] = [];
   private disconnects = 0;
   private lastDisconnect = 0;
   private closeCause?: 'backlog' | 'unacknowledged' | 'queue_limit' | 'status_timeout' | 'protocol' | 'transport';
@@ -169,8 +193,10 @@ export class RelayClient {
           if (!accepted) {
             if (msg.type !== 'ready' || msg.version !== 1 || this.ended) throw new Error();
             accepted = this.ready = true;
-            this.sent = this.received = this.firstMediaAt = 0;
+            this.firstMediaAt = this.writing = 0;
+            this.finishGap();
             this.rateSamples = [];
+            this.longSamples = [];
             this.lastProgress = Date.now();
             if (!probe) {
               this.updateTargets(this.targets);
@@ -181,6 +207,11 @@ export class RelayClient {
             this.finish?.(true);
           } else if (msg.type === 'status') {
             this.statusUpdate(msg.receivedBytes, msg.destinations);
+            // Optional observations only. Never infer a reserve from byte
+            // receipts, or enable a new transport based on extra fields.
+            this.reserveMs = counter(msg.reserveMs);
+            this.skippedFrames = counter(msg.skippedFrames);
+            this.framesParsed = counter(msg.framesParsed);
           } else throw new Error();
           timer.refresh();
         } catch {
@@ -209,12 +240,18 @@ export class RelayClient {
             sentBytes: this.sent, receivedBytes: this.received, pendingBytes: this.pendingBytes,
           });
         }
+        const range = this.queue.abandon(Date.now());
+        if (range && !this.testing && this.outcome !== 'drained') {
+          this.lastGap = { at: Date.now(), ...range };
+          streamEvent('relay.unconfirmed', range);
+        }
         this.socket = undefined;
         this.ready = false;
+        this.reserveMs = this.skippedFrames = this.framesParsed = undefined;
         this.outputs.clear();
         this.finish?.(false);
         if (!accepted) reject(new RelayError(reason));
-        else if (!this.ended && !probe && !this.testing) this.reconnect();
+        else if (!this.ended && !probe && !this.testing && !this.videoTest) this.reconnect();
       });
     });
   }
@@ -233,10 +270,13 @@ export class RelayClient {
     const now = Date.now();
     if (bytes > this.received) this.lastProgress = now;
     if (this.firstMediaAt) {
-      this.rateSamples.push({ at: now, bytes });
+      const receipt = { at: now, bytes };
+      this.rateSamples.push(receipt);
+      this.longSamples.push(receipt);
+      while (this.longSamples.length > 2 && this.longSamples[1].at <= now - 30_000) this.longSamples.shift();
       while (this.rateSamples.length > 2 && this.rateSamples[1].at <= now - 5000) this.rateSamples.shift();
     }
-    this.received = bytes;
+    this.queue.receipt(bytes);
     this.backoff = 1000;
     const next = new Map<DestinationId, Output>();
     for (const r of reports) {
@@ -267,35 +307,78 @@ export class RelayClient {
   }
 
   updateTargets(targets: Target[]) {
+    if (this.videoTest && targets.length) throw new RelayError('A video test cannot publish.');
     this.targets = targets;
     if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify({ type: 'destinations', destinations: targets }));
+      this.control(JSON.stringify({ type: 'destinations', destinations: targets }));
     }
   }
 
   newRecording() {
+    this.queue.record();
     if (this.recording && this.ready && this.socket?.readyState === WebSocket.OPEN) {
       this.outputs.clear();
-      this.socket.send(JSON.stringify({ type: 'reset' }));
+      this.resets++;
+      this.reserveMs = this.skippedFrames = this.framesParsed = undefined;
+      streamEvent('relay.reset', { pendingBytes: this.pendingBytes });
+      this.control(JSON.stringify({ type: 'reset' }));
     }
     this.recording = true;
   }
 
-  write(buf: Buffer) {
+  private control(message: string) {
+    try { this.queue.control(message); }
+    catch { this.closeCause = 'queue_limit'; this.socket?.terminate(); return; }
+    this.pump();
+  }
+
+  private pump() {
     const socket = this.socket;
-    if (!this.ready || this.ended || socket?.readyState !== WebSocket.OPEN || (!this.targets.length && !this.testing)) return;
-    if (this.pendingBytes + buf.length > MAX_PENDING) {
-      this.closeCause = 'queue_limit';
-      socket.terminate();
+    if (!this.ready || socket?.readyState !== WebSocket.OPEN) return;
+    while (this.writing < WRITE_WINDOW) {
+      const item = this.queue.take();
+      if (!item) return;
+      const data = typeof item === 'string' ? item : item.data;
+      this.writing += data.length;
+      socket.send(data, (error) => {
+        if (socket !== this.socket) return;
+        this.writing -= data.length;
+        if (error) socket.terminate();
+        else this.pump();
+      });
+    }
+  }
+
+  private finishGap() {
+    if (this.gapStart === undefined) return;
+    const now = Date.now();
+    this.lastGap = { at: now, ageMs: now - this.gapStart, pendingBytes: this.gapBytes };
+    streamEvent('relay.skipped', { skippedBytes: this.gapBytes, durationMs: now - this.gapStart });
+    this.gapStart = undefined;
+    this.gapBytes = 0;
+  }
+
+  write(buf: Buffer) {
+    if (this.ended || !buf.length || (!this.targets.length && !this.testing && !this.videoTest)) return;
+    const now = Date.now();
+    const empty = this.sent === this.received;
+    if (!this.ready || this.socket?.readyState !== WebSocket.OPEN || !this.queue.append(buf, now)) {
+      this.gapStart ??= now;
+      this.gapBytes += buf.length;
+      this.lostBytes += buf.length;
+      if (this.socket?.readyState === WebSocket.OPEN && this.ready) {
+        this.closeCause = 'queue_limit';
+        this.socket.terminate();
+      }
       return;
     }
     if (!this.firstMediaAt) {
-      this.firstMediaAt = Date.now();
-      this.rateSamples.push({ at: this.firstMediaAt, bytes: 0 });
+      this.firstMediaAt = now;
+      this.rateSamples.push({ at: now, bytes: 0 });
+      this.longSamples.push({ at: now, bytes: 0 });
     }
-    if (this.sent === this.received) this.lastProgress = Date.now();
-    this.sent += buf.length;
-    socket.send(buf);
+    if (empty) this.lastProgress = now;
+    this.pump();
   }
 
   get pendingBytes() { return this.ready ? this.sent - this.received : 0; }
@@ -309,38 +392,60 @@ export class RelayClient {
   stats() {
     const now = Date.now();
     return {
+      reserveMs: this.reserveMs, skippedFrames: this.skippedFrames, framesParsed: this.framesParsed,
+      protocol: 1, targetSeconds: 8, queueAgeMs: this.queue.age(now),
+      receivedBytes: this.received, acknowledgedChunk: this.queue.ackSeq,
+      lostBytes: this.lostBytes, lastGap: this.lastGap, resets: this.resets,
       connected: this.ready, pendingBytes: this.pendingBytes, disconnects: this.disconnects,
       recentlyDropped: this.disconnects > 0 && now - this.lastDisconnect < 30_000,
       mediaSeconds: this.ready && this.firstMediaAt ? Math.floor((now - this.firstMediaAt) / 1000) : 0,
+      receive30sKbps: this.ready && this.longSamples.length && now - this.longSamples[0].at >= 30_000
+        ? relayReceiveRate(this.longSamples, now)?.kbps : undefined,
+      progressAgeMs: this.pendingBytes ? now - this.lastProgress : 0,
       receiveKbps: this.ready ? relayReceiveRate(this.rateSamples, now)?.kbps : undefined,
     };
   }
 
-  /** Discard queued bytes on a congested connection before changing the encode. */
+  /** Last resort at minimum quality when the time limit is near. */
   discardBacklog() {
     this.closeCause = 'backlog';
+    this.socket?.terminate();
+  }
+
+  abort() {
+    this.outcome = 'immediate';
+    this.ended = true;
+    this.finishGap();
+    clearTimeout(this.retry);
+    this.finish?.(false);
     this.socket?.terminate();
   }
 
   stop(): Promise<void> | undefined {
     if (this.ended) return;
     this.ended = true;
+    this.finishGap();
     clearTimeout(this.retry);
     const socket = this.socket;
     if (this.testing || !this.ready || socket?.readyState !== WebSocket.OPEN || !this.sent) {
+      this.outcome = this.disconnects || this.lostBytes ? 'interrupted' : 'empty';
       socket?.terminate();
       return;
     }
     return new Promise<void>((resolve) => {
-      const timer = setTimeout(() => this.finish?.(false), 15_000);
+      const timer = setTimeout(() => {
+        this.outcome = 'timeout';
+        this.finish?.(false);
+      }, 15_000);
       this.finish = (drained) => {
         this.finish = undefined;
         clearTimeout(timer);
-        streamEvent('relay.stopped', { drained });
+        this.outcome ??= drained ? 'drained' : 'interrupted';
+        streamEvent('relay.stopped', { drained, result: this.outcome });
         socket.terminate();
         resolve();
       };
-      socket.send(JSON.stringify({ type: 'stop' }));
+      this.control(JSON.stringify({ type: 'stop' }));
     });
   }
 }

@@ -11,6 +11,7 @@ import {
 } from './facebook';
 import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
 import { RelayClient, RelayError } from './relay';
+import { VideoTest, type VideoReport } from './relay-test';
 import { currentRelay, requireRelay } from './relay-settings';
 import { startLoopMonitor, streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
@@ -50,9 +51,50 @@ type TestMode = 'instant' | 'delayed';
 type UploadResult = Awaited<ReturnType<RelayClient['testUpload']>> | { error: string };
 type UploadTest = { client: RelayClient; mode: TestMode; origin: string; timer?: NodeJS.Timeout };
 let uploadTest: UploadTest | undefined;
+let videoTest: { client: RelayClient; origin: string; test: VideoTest; timer: NodeJS.Timeout } | undefined;
+const VIDEO_RESULTS = 'stream:video-tests';
+
+function videoResults(origin: string) {
+  const row = cacheRead<{ origin: string; results: VideoReport[] }>(VIDEO_RESULTS);
+  return row?.value.origin === origin ? row.value.results : [];
+}
+
+function finishVideoTest(active: NonNullable<typeof videoTest>) {
+  if (videoTest !== active) return;
+  videoTest = undefined;
+  const { origin, test } = active;
+  try {
+    cacheWrite(VIDEO_RESULTS, { origin, results: [test.report, ...videoResults(origin)].slice(0, 6) });
+  } catch {
+    streamEvent('relay.upload_test_save_failed', { mode: 'video' });
+  }
+}
+
+export function startVideoTest(seconds: number, videoKbps: number) {
+  if (![180, 1800].includes(seconds) || ![1400, 2000, 3000].includes(videoKbps)) {
+    throw new RelayError('Choose a supported duration and 720p video rate.');
+  }
+  if (streamer.isOn() || draining || relayTestActive()) throw new RelayError('Wait for the current stream or test to finish.');
+  const config = requireRelay();
+  const client = new RelayClient(config);
+  const origin = 'https://' + new URL(config.endpoint).host;
+  const test = new VideoTest(client, seconds, videoKbps);
+  const timer = setTimeout(() => {
+    if (videoTest === active) void test.run().finally(() => finishVideoTest(active));
+  }, 5000);
+  const active = videoTest = { client, origin, test, timer };
+  streamEvent('relay.video_test_scheduled', { testId: client.sessionId, seconds, videoKbps });
+}
+
+export function cancelVideoTest(note = 'Cancelled by the operator.') {
+  if (!videoTest) return;
+  clearTimeout(videoTest.timer);
+  videoTest.test.cancel(note);
+  finishVideoTest(videoTest);
+}
 
 export function relayTestActive() {
-  return !!uploadTest;
+  return !!uploadTest || !!videoTest;
 }
 
 // Keep one result of each kind so a reconnect or page reload preserves the comparison.
@@ -62,7 +104,9 @@ function uploadTestStatus(origin: string) {
     if (row?.value.origin === origin) return { at: row.updatedAt, ...row.value.result };
   }
   return {
-    active: uploadTest?.timer ? 'waiting' as const : uploadTest?.mode,
+    video: videoTest?.test.report,
+    recent: videoResults(origin),
+    active: videoTest ? 'video' as const : uploadTest?.timer ? 'waiting' as const : uploadTest?.mode,
     instant: last('instant'),
     delayed: last('delayed'),
   };
@@ -79,7 +123,7 @@ function finishUploadTest(test: UploadTest, result: UploadResult) {
 }
 
 export function testRelayUpload(delayed = false) {
-  if (streamer.isOn() || draining || uploadTest) throw new RelayError('Wait for streaming or the current upload test to finish.');
+  if (streamer.isOn() || draining || relayTestActive()) throw new RelayError('Wait for streaming or the current upload test to finish.');
   const config = requireRelay();
   const test: UploadTest = {
     client: new RelayClient(config), mode: delayed ? 'delayed' : 'instant',
@@ -153,6 +197,8 @@ export type StreamOverview = StreamStatus & {
   relaySource?: 'admin' | 'environment';
   uploadTests?: ReturnType<typeof uploadTestStatus>;
   draining: boolean;
+  drain?: ReturnType<Streamer['drainStatus']>;
+  lastDrain?: ReturnType<Streamer['drainResult']>;
   nextStart: ReturnType<typeof planStreamStart>;
   title: string;
   subtitle: string;
@@ -174,7 +220,9 @@ function streamTargets(s: SettingsShape) {
   const youtubeApi = s.streamYoutubeEnabled && yt.connected;
   const youtubeKey = s.streamYoutubeEnabled && !!s.streamYoutubeKey.trim();
   const copies = Number(youtubeApi || youtubeKey) + Number(facebookApi || facebookKey);
-  const plan = planStreamStart(s.streamQuality, s.streamUploadMbps, s.streamMode === 'relay' ? Math.min(copies, 1) : copies);
+  const relay = s.streamMode === 'relay' && currentRelay();
+  const measurements = relay ? videoResults(relay.origin).filter(r => r.phase === 'pass') : undefined;
+  const plan = planStreamStart(s.streamQuality, s.streamUploadMbps, s.streamMode === 'relay' ? Math.min(copies, 1) : copies, measurements);
   return { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan };
 }
 
@@ -185,7 +233,7 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
   if (streamer.isOn() && streamer.status().relay) throw new Error('Stop the current relay stream first.');
   // A scheduled or remote start takes priority. Reuse the test session ID
   // so the service can replace its socket even before seeing the close.
-  const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay(), uploadTest?.client.sessionId) : undefined;
+  const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay(), uploadTest?.client.sessionId ?? videoTest?.client.sessionId) : undefined;
   const { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, plan } = streamTargets(s);
   if (!facebookApi && !facebookKey && !youtubeApi && !youtubeKey) {
     streamEvent('stream.rejected', { from, youtubeAuthProblem: !!yt.problem, facebookAuthProblem: !!fb.problem });
@@ -193,6 +241,7 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
     if (s.streamFacebookEnabled && fb.problem) throw new Error(fb.problem);
     throw new Error('Turn on YouTube or Facebook below and connect it (or add its stream key) first.');
   }
+  cancelVideoTest('Cancelled because a stream started.');
   if (uploadTest) {
     clearTimeout(uploadTest.timer);
     uploadTest.client.stop();
@@ -499,6 +548,8 @@ export function streamOverview(): StreamOverview {
     relaySource: relay?.source,
     uploadTests: relay && uploadTestStatus(relay.origin),
     draining,
+    drain: streamer.drainStatus(),
+    lastDrain: streamer.drainResult(),
     nextStart: plan,
     title: s.streamTitle,
     subtitle: s.streamSubtitle,

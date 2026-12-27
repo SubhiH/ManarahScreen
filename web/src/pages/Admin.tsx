@@ -806,8 +806,64 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
         </Field>
         <UploadSpeed key={s.streamUploadMbps} saved={s.streamUploadMbps} />
         <StartEstimate plan={st?.nextStart} />
+        {s.streamMode === 'relay' && st?.uploadTests?.recent?.[0]?.phase === 'fail' && (
+          <span className="text-sm text-amber-400">The last video upload test failed. Retest at the planned bitrate before going live.</span>
+        )}
       </CollapsibleCard>
     </>
+  );
+}
+
+function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['uploadTests']>; locked: boolean }) {
+  const qc = useQueryClient();
+  const [videoKbps, setRate] = useState(1400);
+  const [seconds, setDuration] = useState(180);
+  const run = useMutation({
+    mutationFn: api.adminVideoTest,
+    onSettled: () => qc.invalidateQueries({ queryKey: ['admin-stream'] }),
+  });
+  const current = tests.video;
+  return (
+    <section className="flex flex-col gap-2 border-t border-theme-border pt-3 text-sm">
+      <strong>720p video upload test</strong>
+      <p className="text-theme-text-dim">
+        Sends numbered test video with a clock and a test tone to the relay only. No camera or publishing.
+        Disconnect remote desktop during the five-second countdown. A real stream cancels the test.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <select className={btnSecondary} aria-label="Test video bitrate" value={videoKbps}
+          disabled={locked} onChange={e => setRate(Number(e.target.value))}>
+          {[1400, 2000, 3000].map(rate => <option key={rate} value={rate}>{rate} kbps video</option>)}
+        </select>
+        <select className={btnSecondary} aria-label="Test duration" value={seconds}
+          disabled={locked} onChange={e => setDuration(Number(e.target.value))}>
+          <option value={180}>3 minutes</option>
+          <option value={1800}>30 minutes</option>
+        </select>
+        {current ? <button type="button" className={btnSecondary} disabled={run.isPending}
+          onClick={() => run.mutate(null)}>Cancel video test</button> :
+          <button type="button" className={btnSecondary} disabled={locked || run.isPending}
+            onClick={() => run.mutate({ seconds, videoKbps })}>Start video test in 5 seconds</button>}
+      </div>
+      {run.error && <span role="alert" className="text-red-400">{run.error.message}</span>}
+      {current?.phase === 'waiting' && <strong role="status">Disconnect remote desktop now.</strong>}
+      {[...(current ? [current] : []), ...(tests.recent ?? [])].map((r, i) => (
+        <details key={r.testId} open={i === 0} className="text-theme-text-dim">
+          <summary className="cursor-pointer">
+            <strong className={r.phase === 'pass' ? 'text-emerald-400' : r.phase === 'fail' ? 'text-red-400' : 'text-amber-400'}>
+              {r.phase.toUpperCase()}
+            </strong> · {r.videoKbps} kbps · {r.seconds / 60} min · {new Date(r.at).toLocaleString()}
+          </summary>
+          {r.note && <p>{r.note}</p>}
+          <p>{Math.floor(r.elapsedMs / 1000)}s · {r.frames.toLocaleString()} / {(r.seconds * 30).toLocaleString()} source frames
+            {r.encodedKbps !== undefined && <> · encoded {fmtMbps(r.encodedKbps)}</>}
+            {r.receiveKbps !== undefined && <> · received {fmtMbps(r.receiveKbps)}</>}
+            {' '}· oldest pending upload peaked at {(r.peakAgeMs / 1000).toFixed(1)}s</p>
+          {r.phase === 'pass' && r.encodedKbps && <p>Allow at least {(Math.ceil(Math.max(r.encodedKbps, (r.videoKbps + 128) * 1.08) / 8) / 100).toFixed(2)} Mbps sustained upload with 20% headroom.</p>}
+          <p>{r.receivedBytes.toLocaleString()} / {r.encodedBytes.toLocaleString()} bytes confirmed · Test ID <code className="break-all">{r.testId}</code></p>
+        </details>
+      ))}
+    </section>
   );
 }
 
@@ -972,6 +1028,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
             {tests?.instant && active !== 'instant' && <UploadTestResult label="Instant" result={tests.instant} />}
             {tests?.delayed && !['waiting', 'delayed'].includes(active ?? '') && <UploadTestResult label="Delayed" result={tests.delayed} />}
           </div>
+          {tests && <RelayVideoCheck tests={tests} locked={locked} />}
           {probe.data && <span className="text-emerald-400">{probe.data.message}</span>}
           {probe.error && <span role="alert" className="text-red-400">{probe.error.message}</span>}
         </div>
@@ -997,7 +1054,7 @@ function UploadSpeed({ saved }: { saved: number }) {
     <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); update.mutate(); }}>
       <Field
         label="Measured upload speed (Mbps)"
-        hint="Use the display PC’s upload test with streaming stopped. The next stream shares up to 80% of that speed across uploads when possible. Clear and save to start at full quality."
+        hint="Use sustained upload speed to the selected service. The next stream budgets 80% across uploads. With no measurement, Relay at 720p starts at 1400 kbps. Other modes start at full quality."
       >
         <input
           className={cn(inputCls, 'max-w-48')}
@@ -1048,7 +1105,7 @@ function GoLivePanel({ s, st }: { s: SettingsState; st?: StreamStatus }) {
     onError: (e: Error) => setActionError(e.message),
   });
   const stopM = useMutation({
-    mutationFn: () => api.adminStreamStop(),
+    mutationFn: (drainId?: string) => drainId ? api.adminFinishImmediately(drainId) : api.adminStreamStop(),
     onMutate: () => setActionError(undefined),
     onSuccess: done,
     onError: (e: Error) => setActionError(e.message),
@@ -1066,7 +1123,7 @@ function GoLivePanel({ s, st }: { s: SettingsState; st?: StreamStatus }) {
       {on ? (
         <button
           type="button"
-          onClick={() => stopM.mutate()}
+          onClick={() => stopM.mutate(undefined)}
           disabled={stopM.isPending}
           className="w-full rounded-md bg-red-600 px-5 py-3 text-base font-semibold text-white hover:brightness-110 disabled:opacity-50"
         >
@@ -1081,6 +1138,27 @@ function GoLivePanel({ s, st }: { s: SettingsState; st?: StreamStatus }) {
         >
           {st?.draining ? 'Finishing buffered video…' : startM.isPending ? 'Starting…' : '● Go live'}
         </button>
+      )}
+      {st?.drain && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span>Up to {Math.ceil(st.drain.remainingMs / 1000)}s left to finish · {st.drain.pendingBytes.toLocaleString()} bytes unconfirmed</span>
+          <button type="button" className={btnSecondary} disabled={stopM.isPending} onClick={() => {
+            if (st.drain && window.confirm('End the broadcast immediately? Viewers may miss buffered video.')) stopM.mutate(st.drain.id);
+          }}>Stop immediately</button>
+        </div>
+      )}
+      {!on && !st?.draining && st?.lastDrain && (
+        <span role="status" className={st.lastDrain.result === 'drained' && !st.lastDrain.interruptions ? 'text-emerald-400' : 'text-amber-400'}>
+          {({
+            drained: 'Relay confirmed the final buffer drained.',
+            timeout: 'Relay drain timed out. The ending may be missing.',
+            interrupted: 'Relay disconnected before confirming the ending.',
+            immediate: 'Stopped immediately. Buffered video may be missing.',
+            empty: 'No video was queued for the relay.',
+            encoder_incomplete: 'Encoder did not finish cleanly. Check the ending.',
+          } as Record<string, string>)[st.lastDrain.result]}
+          {st.lastDrain.interruptions > 0 && ' Earlier interruptions or encoder resets may have caused gaps.'}
+        </span>
       )}
       {!on && missingRelay && <span role="alert" className="text-sm text-amber-400">Relay unavailable. Configure it or select Direct under Upload route.</span>}
       {!ready && !on && (
@@ -1252,7 +1330,7 @@ function LiveChecks({ st }: { st: StreamStatus }) {
             key={d.id}
             tone={c.tone}
             label={d.label}
-            text={c.text}
+            text={st.relay && d.sendKbps !== undefined ? c.text + ' · relay output ' + fmtMbps(d.sendKbps) : c.text}
             link={producer ? 'https://www.facebook.com/live/producer' : pageLink ?? d.watchUrl}
             linkText={producer ? 'Open Live Producer ↗' : pageLink ? 'Open on Facebook ↗' : undefined}
           />
@@ -1308,7 +1386,7 @@ function SoundCheck({ st }: { st: StreamStatus }) {
   );
 }
 
-/** A platform this many seconds behind gets flagged (the server lowers the quality at 8). */
+/** Warn while the upload still has time to recover. */
 const BEHIND_WARN_SECONDS = 4;
 
 function fmtMbps(kbps: number): string {
@@ -1326,9 +1404,16 @@ function RelayCheck({ st }: { st: StreamStatus }) {
     : unstable ? 'Repeated disconnects. Neither platform is receiving a confirmed stream.'
     : stalled ? 'Connected, still waiting for platform output.'
     : live ? 'Forwarding video'
-    : r.mediaSeconds ? 'Waiting for platform output · 8s target buffer' : 'Connected · waiting for video';
+    : r.mediaSeconds ? 'Waiting for platform output' : 'Connected · waiting for video';
   return (
     <StatusRow label="Relay" tone={unstable || stalled ? 'bad' : live && r.connected ? 'ok' : 'wait'} text={text + rate + drops}>
+      <span>Relay v{r.protocol} · {r.targetSeconds}s target · oldest unconfirmed upload {(r.queueAgeMs / 1000).toFixed(1)}s.
+        {' '}{r.reserveMs === undefined ? 'Reserve unavailable' : `Measured reserve ${(r.reserveMs / 1000).toFixed(1)}s`}.
+        Viewer delay unmeasured.</span>
+      {r.framesParsed !== undefined && <span>Relay parsed {r.framesParsed.toLocaleString()} frames.</span>}
+      {!!r.skippedFrames && <span className="text-amber-400">Relay skipped {r.skippedFrames.toLocaleString()} frames.</span>}
+      {!!r.resets && <span className="text-amber-400">{r.resets} encoder resets. Buffered video may have been skipped.</span>}
+      {r.lastGap && <span className="text-amber-400">Last possible gap at {new Date(r.lastGap.at).toLocaleTimeString()} · {(r.lastGap.ageMs / 1000).toFixed(1)}s of pending or skipped upload.</span>}
       {unstable && <span>Check for competing uploads and review the relay logs.</span>}
     </StatusRow>
   );

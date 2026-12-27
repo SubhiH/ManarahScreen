@@ -145,6 +145,12 @@ export type StreamDestinationStatus = {
   sendKbps?: number;
 };
 
+export type VideoReport = {
+  testId: string; seconds: number; videoKbps: number; at: number; phase: string; frames: number;
+  elapsedMs: number; peakAgeMs: number; encodedBytes: number; receivedBytes: number;
+  encodedKbps?: number; receiveKbps?: number; note?: string;
+};
+
 export type RelayUploadResult = { at: number } & (
   { kbps: number; ms: number; complete: boolean } | { error: string }
 );
@@ -154,15 +160,22 @@ export type StreamStatus = {
   on: boolean;
   logProblem?: string;
   draining: boolean;
+  drain?: { id: string; remainingMs: number; pendingBytes: number };
+  lastDrain?: { at: number; result: string; interruptions: number };
   relayConfigured: boolean;
   relayOrigin?: string;
   relaySource?: 'admin' | 'environment';
   uploadTests?: {
-    active?: 'waiting' | 'instant' | 'delayed';
+    active?: 'waiting' | 'instant' | 'delayed' | 'video';
+    video?: VideoReport;
+    recent: VideoReport[];
     instant?: RelayUploadResult;
     delayed?: RelayUploadResult;
   };
   relay?: {
+    reserveMs?: number; framesParsed?: number; skippedFrames?: number;
+    protocol: number; targetSeconds: number; queueAgeMs: number; resets: number; lostBytes: number;
+    lastGap?: { at: number; ageMs: number; pendingBytes: number };
     connected: boolean; behind: number; pendingBytes: number;
     disconnects: number; recentlyDropped: boolean; mediaSeconds: number; receiveKbps?: number;
   };
