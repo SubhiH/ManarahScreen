@@ -826,9 +826,14 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
 const videoTestSelectCls = cn(inputCls,
   'font-semibold disabled:cursor-not-allowed disabled:text-theme-text-dim [&>option]:bg-theme-bg [&>option]:text-theme-text');
 
+const videoTestProfiles = [
+  { height: 720, videoKbps: 1400 }, { height: 720, videoKbps: 2000 }, { height: 720, videoKbps: 3000 },
+  { height: 1080, videoKbps: 1800 }, { height: 1080, videoKbps: 3000 }, { height: 1080, videoKbps: 4500 },
+];
+
 function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['uploadTests']>; locked: boolean }) {
   const qc = useQueryClient();
-  const [videoKbps, setRate] = useState(2000);
+  const [profile, setProfile] = useState(1);
   const [seconds, setDuration] = useState(180);
   const run = useMutation({
     mutationFn: api.adminVideoTest,
@@ -842,10 +847,10 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
         Uses a test pattern without going live or changing broadcast settings. Disconnect remote desktop during the countdown.
       </p>
       <div className="flex flex-wrap items-center gap-2">
-        <select className={videoTestSelectCls} aria-label="Test video quality" value={videoKbps}
-          disabled={locked} onChange={e => setRate(Number(e.target.value))}>
-          {[1400, 2000, 3000, 4500].map(rate => (
-            <option key={rate} value={rate}>{rate === 4500 ? '1080p' : '720p'} · {rate} kbps</option>
+        <select className={videoTestSelectCls} aria-label="Test video quality" value={profile}
+          disabled={locked} onChange={e => setProfile(Number(e.target.value))}>
+          {videoTestProfiles.map(({ height, videoKbps }, i) => (
+            <option key={i} value={i}>{height}p · {videoKbps} kbps</option>
           ))}
         </select>
         <select className={videoTestSelectCls} aria-label="Test duration" value={seconds}
@@ -856,7 +861,7 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
         {current ? <button type="button" className={btnSecondary} disabled={run.isPending}
           onClick={() => run.mutate(null)}>Cancel video test</button> :
           <button type="button" className={btnSecondary} disabled={locked || run.isPending}
-            onClick={() => run.mutate({ seconds, videoKbps })}>Start video test in 5 seconds</button>}
+            onClick={() => run.mutate({ seconds, ...videoTestProfiles[profile] })}>Start video test in 5 seconds</button>}
       </div>
       {run.error && <span role="alert" className="text-red-400">{run.error.message}</span>}
       {current?.phase === 'waiting' && <strong role="status">Disconnect remote desktop now.</strong>}
@@ -910,6 +915,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const key = useRef<HTMLInputElement>(null);
   const probe = useConnectionTest('relay');
   const tests = st?.uploadTests;
+  const [testsOpen, setTestsOpen] = useState(false);
   const locked = !st || st.on || st.draining || update.isPending || saving || probe.isPending || !!tests?.video;
 
   function paste(e: React.ClipboardEvent<HTMLInputElement>) {
@@ -1007,7 +1013,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
             )}
           </div>
           {tests && (
-            <details open={!!tests.video}>
+            <details open={testsOpen || !!tests.video} onToggle={e => setTestsOpen(e.currentTarget.open)}>
               <summary className="cursor-pointer">Test relay upload{tests.video ? ' · ' + tests.video.phase : tests.recent[0] ? ' · last result ' + tests.recent[0].phase : ''}</summary>
               <RelayVideoCheck tests={tests} locked={locked} />
             </details>

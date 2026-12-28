@@ -153,7 +153,8 @@ export class RelayClient {
         ...message, resent: this.transport.resent, dropped: this.transport.dropped,
         encodedBytes: this.produced, confirmedBytes: stats.receivedBytes, wireBytes: stats.wireBytes,
         wireKbps5: stats.wireKbps5, wireKbps30: stats.wireKbps30,
-        confirmedKbps5: stats.receiveKbps, confirmedKbps30: stats.receive30sKbps,
+        // A live camera report uses all 40 slots. Keep the extra rate window on tests only.
+        confirmedKbps5: stats.receiveKbps, confirmedKbps30: source?.cameraWidth == null ? stats.receive30sKbps : undefined,
         ...this.transport.flow, lanes: stats.lanes, laneLosses: stats.laneLosses, disconnects: stats.disconnects,
         skipReason: reason === 'time' ? 1 : reason === 'bytes' ? 2 : reason === 'pieces' ? 3 : 0,
         finishing: this.ended && !this.transport.waitingToStop, height: source?.height, cameraWidth: source?.cameraWidth,

@@ -19,10 +19,11 @@ Run [STREAMING_DIAGNOSTICS.kql](STREAMING_DIAGNOSTICS.kql) in the MIC relay Log 
 | --- | --- |
 | `level`, `height`, `encodedKbps`, `encodedBytes` | Video target, output height and actual encoder traffic including audio and packaging. |
 | `wireBytes`, `wireKbps5`, `wireKbps30` | Latest relay status including message headers and duplicate pieces. Status arrives every second, independently of acknowledgments. Use `session.closed.averageKbps` for the relay’s final average. |
-| `confirmedBytes`, `confirmedKbps5`, `confirmedKbps30` | Contiguous payload confirmed by the relay. Rate windows need time to fill. |
+| `confirmedBytes`, `confirmedKbps5`, `confirmedKbps30` | Contiguous payload confirmed by the relay. The 30-second rate is omitted when camera width is reported to leave space for the stall counter. |
 | `queueMs`, `queueBytes`, `peakAgeMs`, `peakBytes`, `queueLimitMs`, `queueLimitBytes` | Age of oldest piece, pending bytes, peaks and limits. These do not measure end-to-end viewer delay. |
 | `unsentBytes`, `flightBytes`, `heldBytes` | Breakdown of queue bytes into waiting for a lane, sent without a receipt, and received out of order. A growing held count suggests a missing earlier piece. |
 | `socketBytes`, `windowBytes`, `lanes`, `laneLosses`, `disconnects` | Bytes buffered locally by WebSockets, aggregate lane allowance, active lanes, lane losses and control disconnects. A small socket buffer alone cannot prove delivery. |
+| `laneStalls` | Number of video connections terminated by the PC after six seconds with outstanding data and no acknowledgment progress on that lane. Compare with total `laneLosses`. This identifies who initiated recovery, but cannot locate the underlying slowdown. |
 | `resent`, `dropped`, `droppedBytes`, `skipReason` | Retries, discarded pieces and bytes, and latest limit hit (0 none, 1 time, 2 bytes, 3 piece count). Compare with `upload.gap` and final abandoned pieces. |
 | `cameraWidth`, `cameraHeight`, `cameraFps`, `encoderFps`, `encoderSpeed`, `droppedFrames`, `sourceGapMs` | Camera dimensions and incoming frames, FFmpeg throughput and drops, and peak browser chunk gap in the current sample. Camera readings apply only to live video. |
 | `cpuPercent`, `loopMaxMs`, `fastPreset`, `previewOpen`, `finishing` | Host CPU, longest Node event-loop timer interval (20 ms sampling), fallback preset, preview state and stop phase. |

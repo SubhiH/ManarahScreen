@@ -18,7 +18,7 @@ AppServiceConsoleLogs
     peakUnsentBytes = max(tolong(e.unsentBytes)), peakOutOfOrderBytes = max(tolong(e.heldBytes)),
     maxCpuPct = maxif(toint(e.cpuPercent), eventName == "pc"), maxLoopMs = max(toint(e.loopMaxMs)),
     minCameraFps = min(toint(e.cameraFps)), maxCameraHeight = max(toint(e.cameraHeight)),
-    peakLaneCount = max(toint(e.lanes)), laneLosses = max(toint(e.laneLosses)),
+    peakLaneCount = max(toint(e.lanes)), laneLosses = max(toint(e.laneLosses)), laneStalls = max(toint(e.laneStalls)),
     retransmits = max(tolong(e.resent)), recovered = max(tolong(e.upload.recovered)),
     sampledDiscards = max(tolong(e.dropped)), finishingReports = countif(eventName == "pc" and tobool(e.finishing)),
     skipReason = max(toint(e.skipReason)),

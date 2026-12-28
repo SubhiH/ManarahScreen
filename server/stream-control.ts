@@ -11,7 +11,7 @@ import {
 } from './facebook';
 import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
 import { RelayClient, RelayError } from './relay';
-import { VideoTest, type VideoReport } from './relay-test';
+import { testHeight, VideoTest, type VideoReport } from './relay-test';
 import { currentRelay, requireRelay } from './relay-settings';
 import { streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
 import { latestStreamEdge, streamScheduleInfo } from './stream-schedule';
@@ -66,22 +66,21 @@ function finishVideoTest(active: NonNullable<typeof videoTest>) {
   }
 }
 
-export function startVideoTest(seconds: number, videoKbps: number, lanes = 8) {
+export function startVideoTest(seconds: number, videoKbps: number, lanes = 8, height?: number) {
   if (lanes !== 8) throw new RelayError('Reload Admin to use the current relay test.');
-  if (![180, 1800].includes(seconds) || ![1400, 2000, 3000, 4500].includes(videoKbps)) {
-    throw new RelayError('Choose a supported duration and video rate.');
-  }
+  if (![180, 1800].includes(seconds)) throw new RelayError('Choose a supported test duration.');
+  const size = testHeight(videoKbps, height);
   if (streamer.isOn() || draining || relayTestActive()) throw new RelayError('Wait for the current stream or test to finish.');
   const config = requireRelay();
   const client = new RelayClient(config, undefined, 8);
   const origin = 'https://' + new URL(config.endpoint).host;
-  const test = new VideoTest(client, seconds, videoKbps);
+  const test = new VideoTest(client, seconds, videoKbps, size);
   const timer = setTimeout(() => {
     if (videoTest === active) void test.run().finally(() => finishVideoTest(active));
   }, 5000);
   const active = { client, origin, test, timer };
   videoTest = active;
-  streamEvent('relay.video_test_scheduled', { testId: client.testId, seconds, videoKbps });
+  streamEvent('relay.video_test_scheduled', { testId: client.testId, seconds, height: size, videoKbps });
 }
 
 export function cancelVideoTest(note = 'Cancelled by the operator.') {

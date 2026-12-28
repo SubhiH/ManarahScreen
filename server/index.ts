@@ -899,7 +899,7 @@ app.delete('/api/admin/stream/relay', requireAdmin, (_req, res) => {
 
 app.post('/api/admin/stream/relay/video-test', requireAdmin, (req, res) => {
   try {
-    startVideoTest(req.body?.seconds, req.body?.videoKbps, req.body?.lanes);
+    startVideoTest(req.body?.seconds, req.body?.videoKbps, req.body?.lanes, req.body?.height);
     res.status(202).json({ scheduled: true });
   } catch (error) {
     if (!(error instanceof RelayError)) throw error;

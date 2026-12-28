@@ -8,7 +8,16 @@ import { QUEUE_MS } from './relay-v2';
 import { cpuTotals, encoderOptions, monitorUpload, resolveFfmpeg } from './stream';
 import { startLoopMonitor, streamEvent } from './stream-log';
 
-export function videoTestArgs(seconds: number, kbps: number, relay = true) {
+// Older Admin builds send only a bitrate. Keep those requests unambiguous.
+export function testHeight(kbps: number, height?: number) {
+  const size = height === undefined ? (kbps === 4500 ? 1080 : 720) : height;
+  if (size === 720 && [1400, 2000, 3000].includes(kbps)) return size;
+  if (size === 1080 && [1800, 3000, 4500].includes(kbps)) return size;
+  throw new RelayError('Choose a supported test resolution and bitrate.');
+}
+
+export function videoTestArgs(seconds: number, kbps: number, relay = true, height?: number) {
+  const size = testHeight(kbps, height) === 1080 ? '1920x1080' : '1280x720';
   // Use a relative font name so the Windows drive separator never enters the filter.
   const font = [
     ['C:/Windows/Fonts', 'arial.ttf'],
@@ -19,7 +28,7 @@ export function videoTestArgs(seconds: number, kbps: number, relay = true) {
   const rate = kbps + 'k';
   return { cwd: font?.[0], args: [
     '-hide_banner', '-loglevel', 'error', '-nostdin',
-    '-re', '-f', 'lavfi', '-i', kbps === 4500 ? 'testsrc2=size=1920x1080:rate=30' : 'testsrc2=size=1280x720:rate=30',
+    '-re', '-f', 'lavfi', '-i', `testsrc2=size=${size}:rate=30`,
     '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
     '-t', String(seconds), '-vf', 'drawtext=' + (font ? 'fontfile=' + font[1] + ':' : '') + label,
     '-c:v', 'libx264', ...encoderOptions(relay), '-profile:v', 'high',
@@ -46,8 +55,8 @@ export type VideoReport = {
 export class VideoTest {
   readonly report: VideoReport;
   private cancelEncoder?: () => void;
-  constructor(private client: RelayClient, seconds: number, videoKbps: number) {
-    this.report = { height: videoKbps === 4500 ? 1080 : 720, lanes: client.lanes, testId: client.testId, seconds, videoKbps, at: Date.now(), phase: 'waiting',
+  constructor(private client: RelayClient, seconds: number, videoKbps: number, height?: number) {
+    this.report = { height: testHeight(videoKbps, height), lanes: client.lanes, testId: client.testId, seconds, videoKbps, at: Date.now(), phase: 'waiting',
       frames: 0, elapsedMs: 0, encodedBytes: 0, receivedBytes: 0, peakAgeMs: 0 };
   }
 
@@ -88,7 +97,7 @@ export class VideoTest {
         r.abandonedChunks = stats.abandonedChunks;
         return stats;
       };
-      const { cwd, args } = videoTestArgs(r.seconds, r.videoKbps, !!r.lanes);
+      const { cwd, args } = videoTestArgs(r.seconds, r.videoKbps, !!r.lanes, r.height);
       const child = spawn(resolveFfmpeg(), args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       this.cancelEncoder = () => child.kill('SIGKILL');
       r.phase = 'running';

@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { RelayClient } from '../server/relay';
 import { frame, QUEUE_BYTES, QUEUE_MS } from '../server/relay-v2';
-import { videoTestArgs } from '../server/relay-test';
+import { testHeight, VideoTest, videoTestArgs } from '../server/relay-test';
 import { encoderOptions, liveRateOptions, planStreamStart, resolveFfmpeg, Streamer } from '../server/stream';
 
 async function until(done: () => boolean) {
@@ -98,6 +98,24 @@ test('1080p requires explicit selection and a measured single-upload budget with
   assert.equal(planStreamStart('1080p', 6.24, 1, [], true).height, 720);
   assert.equal(planStreamStart('1080p', 6.25, 1, [{videoKbps: 4500, encodedKbps: 5100}], true).height, 720);
   assert.equal(planStreamStart('1080p', 6.25, 2).height, 720);
+});
+
+test('lower bitrate 1080p tests keep their size and cannot change 720p broadcast estimates', async t => {
+  const { client } = await fixture(t, 8);
+  for (const kbps of [1800, 3000, 4500]) {
+    const trial = new VideoTest(client, 180, kbps, 1080);
+    assert.equal(trial.report.height, 1080);
+    const { args } = videoTestArgs(180, kbps, true, trial.report.height);
+    assert.ok(args.includes('testsrc2=size=1920x1080:rate=30'));
+    for (const flag of ['-b:v', '-minrate', '-maxrate']) assert.equal(args[args.indexOf(flag) + 1], kbps + 'k');
+  }
+  assert.equal(testHeight(3000), 720);
+  assert.equal(testHeight(4500), 1080);
+  for (const [kbps, height] of [[1800, 720], [4500, 720], [1400, 1080], [3000, 1440]]) {
+    assert.throws(() => testHeight(kbps, height), /supported test/);
+  }
+  const plan = planStreamStart('720p', 4.3, 1, [{ height: 1080, videoKbps: 3000, encodedKbps: 3600 }], true);
+  assert.equal(plan.videoKbps, 3000);
 });
 
 test('relay presets keep B frames and two-second keyframes, Direct keeps its existing tuning', () => {
@@ -297,7 +315,8 @@ test('PC log separates relay traffic, in-order acknowledgments and pieces held b
   assert.equal(pc.queueLimitMs, 60000);
   assert.equal(pc.cameraWidth, 1920);
   assert.equal(pc.height, 1080);
-  assert.ok(Object.keys(pc).length + 2 <= 40); // Both rate windows are still warming up.
+  assert.equal(pc.laneStalls, 0);
+  assert.ok(Object.keys(pc).length + 1 <= 40); // Five-second confirmed rate is still warming up.
   for (const [key, value] of Object.entries(pc)) {
     assert.match(key, /^[A-Za-z][A-Za-z0-9]{0,30}$/);
     assert.ok(Number.isFinite(value) || typeof value === 'boolean');
@@ -306,6 +325,24 @@ test('PC log separates relay traffic, in-order acknowledgments and pieces held b
   await until(() => client.stats().receivedBytes === 32768);
   assert.equal(client.stats().heldBytes, 0);
   assert.equal(client.stats().flightBytes, 0);
+});
+
+test('PC distinguishes a lane closed after six seconds without progress from a remote close', async t => {
+  const { client, pieces, messages } = await fixture(t, 1);
+  await client.connectTestVideo();
+  client.write(Buffer.alloc(512));
+  await until(() => pieces.length === 1);
+  pieces[0].lane.terminate();
+  await until(() => pieces.length === 2);
+  assert.equal(client.stats().laneStalls, 0);
+  assert.equal(client.stats().laneLosses, 1);
+  await delay(6000);
+  await until(() => client.stats().laneLosses === 2);
+  client.diagnostics(1800, 2020, 20, 1, { level: 1800, height: 1080 });
+  await until(() => messages.some(m => m.type === 'pc'));
+  const report = messages.find(m => m.type === 'pc')!;
+  assert.equal(report.laneStalls, 1);
+  assert.equal(report.laneLosses, 2);
 });
 
 test('normal stop lets a backlog arrive before starting the relay stop timer', async t => {

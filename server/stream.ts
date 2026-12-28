@@ -140,10 +140,11 @@ const UPLOAD_SHARE = 0.8;
 /** Use only an explicit upload measurement here. Leave 20% for fluctuations
  * and other traffic, dividing the remaining capacity across actual targets. */
 export function planStreamStart(quality: StreamQuality, uploadMbps: number, copies: number,
-  relayMeasurements?: readonly { videoKbps: number; encodedKbps?: number }[], enhanced = false) {
+  relayMeasurements?: readonly { height?: number; videoKbps: number; encodedKbps?: number }[], enhanced = false) {
   const budget = uploadMbps > 0 ? uploadMbps * 1000 * UPLOAD_SHARE : Infinity;
   const cost = (l: Level) => Math.max(levelKbps(l), ...(relayMeasurements ?? [])
-    .filter(r => r.videoKbps === l.videoKbps).map(r => r.encodedKbps ?? 0));
+    .filter(r => r.videoKbps === l.videoKbps && (r.height === undefined || r.height === l.height))
+    .map(r => r.encodedKbps ?? 0));
   // Pick the picture size once before opening the camera. Switching sizes
   // mid-broadcast would reconnect the platform outputs.
   const fullHD = enhanced && quality === '1080p' && uploadMbps > 0 && cost(FULL_HD[0]) <= budget;

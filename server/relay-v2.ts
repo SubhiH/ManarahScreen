@@ -74,6 +74,7 @@ export class RelayV2 {
   resent = 0;
   losses = 0;
   laneLosses = 0;
+  private laneStalls = 0;
   restarts = 0;
   lastLoss = 0;
   gap?: { at: number; ageMs: number; pendingBytes: number; firstSeq: number; lastSeq: number;
@@ -96,6 +97,7 @@ export class RelayV2 {
     const flightBytes = this.lanes.reduce((sum, l) => sum + l.outstanding, 0);
     return {
       flightBytes, heldBytes: this.held, unsentBytes: this.pending - this.held - flightBytes,
+      laneStalls: this.laneStalls,
       windowBytes: this.lanes.reduce((sum, l) => sum + (l.ready ? l.window : 0), 0),
       socketBytes: this.lanes.reduce((sum, l) => sum + (l.socket?.bufferedAmount ?? 0), 0),
       peakBytes: this.peakBytes, peakAgeMs: this.peakAgeMs,
@@ -249,7 +251,12 @@ export class RelayV2 {
         const now = this.now();
         if (this.control && now - this.lastHeard > 8000) this.control.terminate();
         for (const l of this.lanes) {
-          if (this.connected && l.ready && l.outstanding && now - l.progress > 6000) l.socket?.terminate();
+          if (this.connected && l.ready && l.outstanding && now - l.progress > 6000 &&
+              l.socket?.readyState === WebSocket.OPEN) {
+            this.laneStalls++;
+            streamEvent('relay.lane_stalled', { lane: l.id, pendingBytes: l.outstanding, stalledMs: now - l.progress });
+            l.socket.terminate();
+          }
         }
         if (!this.draining) this.trim();
       }, 250);
