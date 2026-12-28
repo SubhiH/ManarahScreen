@@ -1,3 +1,4 @@
+import PresentationsTab from '@/components/PresentationsTab';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
@@ -148,12 +149,13 @@ function LoginPin() {
 
 /* ---------- main panel ---------- */
 
-type Tab = 'sources' | 'layout' | 'prayer' | 'slides' | 'stream' | 'sync' | 'security';
+type Tab = 'sources' | 'layout' | 'prayer' | 'slides' | 'presentations' | 'stream' | 'sync' | 'security';
 const TABS: { key: Tab; label: string }[] = [
   { key: 'sources', label: 'Data Sources' },
   { key: 'layout', label: 'Layout' },
   { key: 'prayer', label: 'Prayer Display' },
   { key: 'slides', label: 'Slides' },
+  { key: 'presentations', label: 'Presentations' },
   { key: 'stream', label: 'Live Stream' },
   { key: 'sync', label: 'Sync' },
   { key: 'security', label: 'Security' },
@@ -201,7 +203,7 @@ function AdminPanel() {
         </button>
       </header>
 
-      <nav className="flex gap-1 border-b border-theme-border/10 bg-theme-surface px-4">
+      <nav className="flex shrink-0 gap-1 overflow-x-auto whitespace-nowrap border-b border-theme-border/10 bg-theme-surface px-4">
         {TABS.map((t) => (
           <button
             key={t.key}
@@ -224,6 +226,10 @@ function AdminPanel() {
         {tab === 'layout' && <LayoutTab s={s} save={save} />}
         {tab === 'prayer' && <PrayerTab s={s} save={save} />}
         {tab === 'slides' && <SlidesTab />}
+        {tab === 'presentations' && <>
+          {saveM.error && <p role="alert" className="mb-3 text-red-400">{saveM.error.message}</p>}
+          <PresentationsTab s={s} save={save} />
+        </>}
         {tab === 'stream' && <StreamTab s={s} save={save} />}
         {tab === 'sync' && <SyncTab s={s} save={save} />}
         {tab === 'security' && <SecurityTab />}

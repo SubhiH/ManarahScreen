@@ -21,6 +21,8 @@ ManarahScreen is a kiosk web app for masjid monitors. It shows today's prayer ti
 
 ## Setup
 
+Use Node.js 22.12 or later. Install dependencies on the display PC so npm selects the correct native image libraries.
+
 ```bash
 npm install
 npm run dev     # server on :4000, web dev on :5173
@@ -41,6 +43,18 @@ Then launch Chrome against the display URL:
 ```bash
 chrome --kiosk http://localhost:4000/
 ```
+
+## Speaker presentations
+
+**Admin → Presentations** works with streaming off. A speaker can start, turn and end slides from the MIC website. These actions never start or stop a broadcast. Keep the regular display page open in Chrome on the PC, using the localhost address. Preview tabs are excluded.
+
+1. Enable presentations on one display PC. The tab reuses the MIC screen computer key. If you add the key here for the first time, website control of streaming stays off. Check for **Speaker remote connected**.
+2. Choose **Picture in picture**, **Side by side** or **Full screen**. Pick the presentation or the camera as the main view. Adjust the smaller view from 15% to 45% of screen width and choose a corner for picture in picture. Use full-screen presentation to show slides without a camera on the monitor.
+3. Choose what to send if a broadcast is also running. **Camera only** is the default and keeps the usual stream graphics. **Presentation only** fills the video with slides. **Match monitor** copies the presentation layout. Both slide modes omit the normal streaming graphics. These choices apply to both Direct and Relay and preserve microphone audio. The streaming pipeline still needs a working camera for video timing.
+4. Create the talk in **Admin → Presentations** on the MIC website and share the speaker link and code. Use a PDF (up to 300 pages), JPEG, PNG or publicly accessible Google Slides link. Export PowerPoint as a PDF first. The PC prepares slides locally and returns small previews to the website.
+5. Test with streaming off first. Start the talk on the phone, advance a slide, then end it. The regular monitor layout should return. During a broadcast, ending the presentation also returns online viewers to the normal camera feed.
+
+The website and its speaker remote must be reachable to receive slide turns. The PC checks in every 15 seconds, reconnects automatically and removes local slides when a talk ends. The presentation temporarily occupies the whole monitor, including the prayer sidebar and countdown area. The tab uses sample images for layout previews.
 
 ## Live streaming
 

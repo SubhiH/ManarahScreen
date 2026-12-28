@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import multer from 'multer';
 import {
-  cacheRead,
+  cacheRead, cacheWrite,
   DATA_DIR,
   DhikrPalette,
   DHIKR_PALETTES,
@@ -73,6 +73,7 @@ import {
 } from './stream-preview';
 import { checkYoutubeAccess, testYoutubeConnection, youtubeAuthUrl, youtubeDisconnect, YoutubeError, youtubeFinishAuth } from './youtube';
 import { facebookChoosePage, facebookConnectWithToken, facebookDisconnect, FacebookError, testFacebookConnection } from './facebook';
+import { Presentations, type Position } from './presentations';
 import { startWebsiteStream, websiteSettingsChanged, websiteStreamStatus } from './website-stream';
 import { startStreamLog, streamEvent, streamFailure, streamLogDownload } from './stream-log';
 
@@ -197,6 +198,54 @@ function sanitizePlace(raw: unknown): OverlayPlace | null {
   const r = (v: number, min: number, max: number) => Math.round(Math.max(min, Math.min(max, v)) * 1000) / 1000;
   return { x: r(x, 0, 1), y: r(y, 0, 1), scale: r(scale, 0.5, 2) };
 }
+
+let presentations: Presentations | undefined;
+let setupProblem: string | undefined;
+const displays = new Set<Response>();
+const positionKey = 'presentation:position';
+function sendPresentation(target?: Response) {
+  const a = presentations?.active();
+  const s = getSettings();
+  const view = a ? {
+    url: '/api/presentation/page/' + a.version + '/' + a.name,
+    main: s.presentationMain, corner: s.presentationCorner, scale: s.presentationScale,
+    layout: s.presentationLayout, online: s.presentationOnline,
+  } : null;
+  const message = 'data: ' + JSON.stringify(view) + '\n\n';
+  if (target) target.write(message);
+  else for (const display of displays) display.write(message);
+}
+
+function configurePresentations() {
+  presentations?.close();
+  presentations = undefined;
+  setupProblem = undefined;
+  const s = getSettings();
+  if (s.presentationEnabled && s.websiteStreamKey) {
+    try {
+      presentations = new Presentations(path.join(DATA_DIR, 'presentations'), s.websiteStreamUrl, s.websiteStreamKey,
+        sendPresentation, cacheRead<Position>(positionKey)?.value, value => cacheWrite(positionKey, value));
+    } catch { setupProblem = 'Check the website address under Live Stream → Website requests.'; }
+  }
+  sendPresentation();
+}
+
+app.get('/api/presentation/events', (req, res) => {
+  if (!fromThisPc(req)) return void res.sendStatus(403);
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+  displays.add(res);
+  sendPresentation(res);
+  const heartbeat = setInterval(() => res.write(': keepalive\n\n'), 15000);
+  res.on('close', () => { displays.delete(res); clearInterval(heartbeat); });
+});
+app.get('/api/presentation/page/:version/:name', (req, res) => {
+  const a = presentations?.active();
+  if (!fromThisPc(req) || !a || a.version !== req.params.version || a.name !== req.params.name) return void res.sendStatus(404);
+  res.set('Cache-Control', 'private, no-store').sendFile(a.file);
+});
+app.get('/api/admin/presentations', requireAdmin, (_req, res) => {
+  res.json(presentations?.status() ?? { connected: false, error: setupProblem, talks: [] });
+});
 
 function previewPaused() {
   return streamer.isOn() || relayDraining() || relayTestActive();
@@ -718,6 +767,23 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     }
     body[key] = v;
   }
+  const choices = {
+    presentationMain: ['slides', 'camera'], presentationLayout: ['inset', 'split', 'full'],
+    presentationOnline: ['camera', 'slides', 'monitor'],
+    presentationCorner: ['top-left', 'top-right', 'bottom-left', 'bottom-right'],
+  };
+  for (const field of Object.keys(choices) as (keyof typeof choices)[]) {
+    if (body[field] !== undefined && !choices[field].includes(body[field]!)) {
+      res.status(400).json({ error: 'Choose a valid presentation setting.' });
+      return;
+    }
+  }
+  if ((body.presentationEnabled !== undefined && typeof body.presentationEnabled !== 'boolean') ||
+      (body.presentationScale !== undefined && (!Number.isInteger(body.presentationScale) ||
+        body.presentationScale < 15 || body.presentationScale > 45))) {
+    res.status(400).json({ error: 'Choose a presentation inset size from 15% to 45%.' });
+    return;
+  }
   if (body.websiteStreamUrl !== undefined) {
     const v = String(body.websiteStreamUrl).trim();
     let ok = false;
@@ -775,6 +841,10 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     tickStreamSchedule();
   }
   if (websiteChanged) websiteSettingsChanged(websiteConnectionChanged);
+  if (websiteConnectionChanged || before.presentationEnabled !== next.presentationEnabled) {
+    cacheWrite(positionKey, null);
+    configurePresentations();
+  } else if (Object.keys(body).some(k => k.startsWith('presentation'))) sendPresentation();
   const { adminPinHash, ...safe } = next;
   res.json(safe);
 });
@@ -1223,6 +1293,10 @@ app.listen(PORT, () => {
   startStreamControl();
   // Then checks the website for start / stop / schedule requests.
   startWebsiteStream();
+  // Rebuild only current decks after a restart. Never keep abandoned slides indefinitely.
+  void fs.promises.rm(path.join(DATA_DIR, 'presentations'), { recursive: true, force: true })
+    .catch(() => console.warn('[presentations] Could not clear old slides.'))
+    .then(configurePresentations);
   const settings = getSettings();
   const hasConfiguredSource =
     ((settings.prayerTimesSource === 'masjidal' || settings.slidesSource === 'masjidal') &&

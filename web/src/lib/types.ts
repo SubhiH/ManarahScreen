@@ -45,6 +45,12 @@ export type PublicSettings = {
   fontScaleClock: number;
   fontScaleJumuah: number;
   fontScaleNextPrayer: number;
+  presentationEnabled: boolean;
+  presentationLayout: 'inset' | 'split' | 'full';
+  presentationMain: 'slides' | 'camera';
+  presentationCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+  presentationScale: number;
+  presentationOnline: 'camera' | 'slides' | 'monitor';
   liveMode: boolean;
   /** Who switched liveMode last: the button, the weekly schedule, or the smart switch. */
   liveModeSource: 'manual' | 'schedule' | 'smart';

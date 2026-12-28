@@ -1,4 +1,6 @@
-import { useMemo, useRef } from 'react';
+import PresentationStage from '@/components/PresentationStage';
+import type { PresentationView } from '@/lib/presentation';
+import { useMemo, useRef, useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { DateTime } from 'luxon';
@@ -52,7 +54,15 @@ export default function Display() {
   );
   // Sends the camera + mic to the server while the stream is on. Not from
   // preview tabs (/?test=…), which would fight the real display for it.
-  useStreamSender(!!settingsQ.data && !searchParams.get('test'), settingsQ.data?.liveCameraLabel ?? '');
+  const [presentation, setPresentation] = useState<PresentationView | null>(null);
+  const preview = !!searchParams.get('test');
+  useEffect(() => {
+    if (preview) return;
+    const events = new EventSource('/api/presentation/events');
+    events.onmessage = e => setPresentation(JSON.parse(e.data));
+    return () => events.close();
+  }, [preview]);
+  useStreamSender(!!settingsQ.data && !preview, settingsQ.data?.liveCameraLabel ?? '', presentation);
 
   const rows = useMemo(
     () => rowsFromPayload(prayerQ.data ?? undefined),
@@ -75,6 +85,15 @@ export default function Display() {
   }
 
   const s = settingsQ.data;
+  if (presentation && !preview) {
+    return (
+      <div className="fixed inset-0 grid place-items-center bg-black">
+        <div style={{ width: 'min(100vw, 177.77778vh)' }}>
+          <PresentationStage view={presentation} cameraLabel={s.liveCameraLabel} />
+        </div>
+      </div>
+    );
+  }
 
   const nextAdhan = findNextAdhan(rows, tz, now);
   const currentKey = findCurrentPrayer(rows, tz, now);

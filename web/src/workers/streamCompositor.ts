@@ -9,7 +9,10 @@
  * page draws the overlay at the camera's resolution.
  */
 
+import { layers, type PresentationView, type Layer } from '../lib/presentation';
+
 type InMessage =
+  | { type: 'presentation'; view: PresentationView | null }
   | { type: 'start'; readable: ReadableStream<VideoFrame>; writable: WritableStream<VideoFrame> }
   | { type: 'overlay'; bitmap: ImageBitmap | null };
 
@@ -24,6 +27,55 @@ const scope = self as unknown as {
   postMessage: (m: CompositorMessage) => void;
 };
 
+let layout: Layer[] | null = null;
+let slide: ImageBitmap | null = null;
+let loading: AbortController | undefined;
+let slideUrl: string | undefined;
+
+function setPresentation(view: PresentationView | null) {
+  layout = view ? layers(view) : null;
+  const url = layout?.some(layer => layer.source === 'slides') ? view?.url : undefined;
+  if (url === slideUrl) return;
+  loading?.abort();
+  // Only hold the last frame while turning pages within the same deck.
+  if (!url || slideUrl?.slice(0, slideUrl.lastIndexOf('/')) !== url.slice(0, url.lastIndexOf('/'))) {
+    slide?.close();
+    slide = null;
+  }
+  slideUrl = url;
+  if (url) {
+    loading = new AbortController();
+    void loadSlide(url, loading.signal);
+  }
+}
+
+async function loadSlide(url: string, signal: AbortSignal) {
+  try {
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error();
+    const bitmap = await createImageBitmap(await response.blob());
+    if (signal.aborted) return bitmap.close();
+    slide?.close();
+    slide = bitmap;
+  } catch {
+    if (!signal.aborted) {
+      setTimeout(() => { if (!signal.aborted) void loadSlide(url, signal); }, 1000);
+    }
+  }
+}
+
+function paint(context: OffscreenCanvasRenderingContext2D, layer: Layer, frame: VideoFrame) {
+  const { width, height } = context.canvas;
+  const x = width * layer.x, y = height * layer.y, w = width * layer.w, h = height * layer.h;
+  context.fillRect(x, y, w, h);
+  const image = layer.source === 'camera' ? frame : slide;
+  if (!image) return;
+  const iw = 'displayWidth' in image ? image.displayWidth : image.width;
+  const ih = 'displayHeight' in image ? image.displayHeight : image.height;
+  const scale = Math.min(w / iw, h / ih);
+  context.drawImage(image, x + (w - iw * scale) / 2, y + (h - ih * scale) / 2, iw * scale, ih * scale);
+}
+
 let overlay: ImageBitmap | null = null;
 let canvas: OffscreenCanvas | null = null;
 let ctx: OffscreenCanvasRenderingContext2D | null = null;
@@ -33,7 +85,9 @@ setInterval(() => scope.postMessage({ type: 'frames', count: frames }), 1_000);
 
 scope.onmessage = (e) => {
   const m = e.data;
-  if (m.type === 'overlay') {
+  if (m.type === 'presentation') {
+    setPresentation(m.view);
+  } else if (m.type === 'overlay') {
     overlay?.close();
     overlay = m.bitmap;
   } else if (m.type === 'start') {
@@ -54,7 +108,7 @@ function composite(frame: VideoFrame, out: TransformStreamDefaultController<Vide
     size = `${w}x${h}`;
     scope.postMessage({ type: 'size', width: w, height: h });
   }
-  if (!overlay) {
+  if (!overlay && !layout) {
     out.enqueue(frame);
     return;
   }
@@ -63,11 +117,16 @@ function composite(frame: VideoFrame, out: TransformStreamDefaultController<Vide
     ctx = canvas.getContext('2d', { alpha: false });
   }
   if (!ctx) {
-    out.enqueue(frame);
-    return;
+    frame.close();
+    throw new Error('Video compositing unavailable');
   }
-  ctx.drawImage(frame, 0, 0, w, h);
-  ctx.drawImage(overlay, 0, 0, w, h);
+  if (layout) {
+    ctx.fillRect(0, 0, w, h);
+    for (const layer of layout) paint(ctx, layer, frame);
+  } else {
+    ctx.drawImage(frame, 0, 0, w, h);
+    if (overlay) ctx.drawImage(overlay, 0, 0, w, h);
+  }
   const composed = new VideoFrame(canvas, {
     timestamp: frame.timestamp,
     duration: frame.duration ?? undefined,

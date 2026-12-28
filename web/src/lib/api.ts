@@ -32,6 +32,10 @@ export const api = {
   slides: () => j<{ slides: UnifiedSlide[] }>('/api/slides'),
 
   // admin
+  adminPresentations: () => j<{
+    connected: boolean; lastOk?: number; error?: string;
+    talks: { id: number; title: string; state: string; pages?: number; slide: number; processing: boolean; problem?: string }[];
+  }>('/api/admin/presentations'),
   adminStatus: () => j<{ configured: boolean }>('/api/admin/status'),
   adminSetup: (pin: string) =>
     j<{ ok: true }>('/api/admin/setup', {

@@ -117,6 +117,12 @@ export type SettingsShape = {
   fontScaleClock: number;
   fontScaleJumuah: number;
   fontScaleNextPrayer: number;
+  presentationEnabled: boolean;
+  presentationLayout: 'inset' | 'split' | 'full';
+  presentationMain: 'slides' | 'camera';
+  presentationCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+  presentationScale: number;
+  presentationOnline: 'camera' | 'slides' | 'monitor';
   liveMode: boolean;                // when true, slide area shows live camera feed
   liveModeSource: 'manual' | 'schedule' | 'smart'; // who set liveMode last
   liveModeChangedAt: number;        // ms epoch of the last actual liveMode change (set by saveSettings)
@@ -213,6 +219,12 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   smartSwitchSilenceSeconds: 300,
   smartSwitchThresholdDb: -50,
   streamOn: false,
+  presentationEnabled: false,
+  presentationLayout: 'inset',
+  presentationMain: 'slides',
+  presentationCorner: 'bottom-right',
+  presentationScale: 25,
+  presentationOnline: 'camera',
   streamMode: 'direct',
   streamRelayQuality: '720p',
   streamQuality: '720p',

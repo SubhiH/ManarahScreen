@@ -1,4 +1,5 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
+import { onlineView, type PresentationView } from '@/lib/presentation';
 import { loadOverlayLogo, renderOverlayBitmap, type OverlayLogo } from '@/lib/streamOverlay';
 import type { StreamOverlay } from '@/lib/types';
 import type { PreviewFrame } from '@/workers/streamPreview';
@@ -52,7 +53,15 @@ const MIME_CANDIDATES = [
  * only in one tab there: the server says so in `isSource`. Any other open
  * display ignores it. Pass enabled=false for preview tabs.
  */
-export function useStreamSender(enabled: boolean, cameraLabel: string) {
+export function useStreamSender(enabled: boolean, cameraLabel: string, presentation: PresentationView | null = null) {
+  // Slide changes must never reopen the camera or restart a healthy recorder.
+  const view = useRef<PresentationView | null>(null);
+  const update = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    view.current = onlineView(presentation);
+    update.current?.();
+  }, [presentation]);
+
   useEffect(() => {
     if (!enabled) return;
     const client = newId();
@@ -116,6 +125,11 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
       debug.restarts = [...debug.restarts.slice(-9), `${new Date().toLocaleTimeString()} ${why}`];
       stopRecording();
       blockedUntil = Date.now() + wait;
+    };
+
+    update.current = () => {
+      if (compositor) compositor.setPresentation(view.current);
+      else if (recorder && view.current) restartSoon('Presentation requires video compositing');
     };
 
     /** Records `stream` from the start: a new session whose first piece carries the WebM header. */
@@ -297,18 +311,19 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
 
         // The title banner and logo, burned into the video.
         let videoTrack = opened.find((t) => t.kind === 'video')!;
-        if (!overlayBroken) {
+        if (!overlayBroken || view.current) {
           const failed = (message: string) => {
             if (gen !== generation) return;
             overlayBroken = true;
-            restartSoon(`overlay failed (${message}) — sending the plain camera`);
+            restartSoon(`overlay failed (${message})`);
           };
-          const c = startCompositor(videoTrack, failed);
+          const c = startCompositor(videoTrack, failed, view.current);
           if (c) {
             compositor = c;
             c.setOverlay(overlay);
             videoTrack = c.track;
           } else {
+            if (view.current) throw new Error('Update Chrome on the display PC to broadcast presentations.');
             warning = [warning, "This Chrome can't add the title and logo to the stream; update Chrome on the display PC."]
               .filter(Boolean)
               .join(' ');
@@ -484,6 +499,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
     const stopTicking = everyFewSeconds(poll, POLL_MS);
     return () => {
       disposed = true;
+      update.current = null;
       stopTicking();
       stopRecording();
       stopPreview();
@@ -499,6 +515,7 @@ type Compositor = {
   /** When the last new camera frame went through. */
   lastFrameAt: () => number;
   fps: () => number | undefined;
+  setPresentation: (view: PresentationView | null) => void;
   setOverlay: (o: StreamOverlay | null) => void;
   dispose: () => void;
 };
@@ -550,7 +567,7 @@ function startPictures(camera: MediaStreamTrack, info: () => Omit<PreviewFrame, 
 }
 
 /** Null when this browser can't do it; the stream then goes out without overlay. */
-function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => void): Compositor | null {
+function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => void, view: PresentationView | null): Compositor | null {
   const w = window as unknown as { MediaStreamTrackProcessor?: TrackProcessor; MediaStreamTrackGenerator?: TrackGenerator };
   if (!w.MediaStreamTrackProcessor || !w.MediaStreamTrackGenerator || typeof OffscreenCanvas === 'undefined') {
     return null;
@@ -561,6 +578,8 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
   let processor: { readable: ReadableStream<VideoFrame> } | null = new w.MediaStreamTrackProcessor({ track: camera });
   const generator = new w.MediaStreamTrackGenerator({ kind: 'video' });
   const worker = new Worker(new URL('../workers/streamCompositor.ts', import.meta.url), { type: 'module' });
+  const setPresentation = (view: PresentationView | null) => worker.postMessage({ type: 'presentation', view });
+  if (view) setPresentation(view);
   worker.postMessage({ type: 'start', readable: processor.readable, writable: generator.writable }, [
     processor.readable as unknown as Transferable,
     generator.writable as unknown as Transferable,
@@ -624,6 +643,7 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
 
   return {
     track: generator,
+    setPresentation,
     lastFrameAt: () => lastFrameAt,
     fps: () => fps,
     setOverlay(o) {
