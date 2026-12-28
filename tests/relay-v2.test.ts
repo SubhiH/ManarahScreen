@@ -120,7 +120,7 @@ test('lower bitrate 1080p tests keep their size and cannot change 720p broadcast
   assert.equal(plan.totalKbps, 3378);
 });
 
-test('relay presets keep B frames and two-second keyframes, Direct keeps its existing tuning', () => {
+test('enhanced presets keep B frames and two-second keyframes, legacy tuning stays available', () => {
   assert.deepEqual(encoderOptions(false), ['-preset', 'veryfast', '-tune', 'zerolatency']);
   for (const fast of [false, true]) {
     assert.deepEqual(encoderOptions(true, fast), ['-preset', fast ? 'veryfast' : 'medium', '-bf', '2']);
@@ -285,7 +285,7 @@ test('a minute at 5 Mbps fits and the 48 MiB safety limit reports the exact gap'
   await stop;
 });
 
-test('live relay uses capped quality while Direct and synthetic loads retain their target rates', () => {
+test('enhanced live video uses capped quality while legacy and synthetic loads retain their target rates', () => {
   assert.deepEqual(liveRateOptions(true, 1400), ['-crf', '18', '-maxrate', '1400k', '-bufsize', '2800k']);
   assert.deepEqual(liveRateOptions(false, 3000), ['-b:v', '3000k', '-maxrate', '3000k', '-bufsize', '6000k']);
   const { args } = videoTestArgs(180, 4500);

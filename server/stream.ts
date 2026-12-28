@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import { RelayClient, type EncoderDiagnostics } from './relay';
+import { DirectBitrate, planDirectStart } from './direct-quality';
 import { FULL_HD, HD, RelayBitrate, relayStart, type StableRate } from './relay-quality';
 import { startLoopMonitor, streamEvent, streamFailure } from './stream-log';
 
@@ -23,7 +24,7 @@ import { startLoopMonitor, streamEvent, streamFailure } from './stream-log';
  * restarts — the other keeps streaming.
  *
  * In Direct mode the PC uploads each copy. In Relay mode the remote host does the fan-out.
- * Direct backpressure affects only this stream. Relay learns from stable delivery.
+ * Direct measures local pusher progress. Relay also confirms remote delivery.
  *
  * Only a display opened on this PC itself (localhost) is accepted as the
  * source, so another screen or laptop on the network can't feed the stream.
@@ -94,7 +95,7 @@ export type StreamStatus = {
 };
 
 /**
- * Treat the selected quality as a ceiling and adapt to sustained backpressure.
+ * Legacy single-lane relay ladder. Current Direct and v2 streams keep their chosen height.
  */
 type Level = { height: number; videoKbps: number; audioKbps: number };
 const LEVELS: Level[] = [
@@ -108,16 +109,16 @@ const LEVELS: Level[] = [
   { height: 360, videoKbps: 300, audioKbps: 64 },
 ];
 // Keep synthetic tests and live broadcasts on the same H.264 settings.
-export function encoderOptions(relay: boolean, fast = false) {
-  return relay ? ['-preset', fast ? 'veryfast' : 'medium', '-bf', '2']
+export function encoderOptions(enhanced: boolean, fast = false) {
+  return enhanced ? ['-preset', fast ? 'veryfast' : 'medium', '-bf', '2']
     : ['-preset', 'veryfast', '-tune', 'zerolatency'];
 }
 
-// Keep the same VBV ceiling and two-second buffer. Live relay video can
+// Keep the same VBV ceiling and two-second buffer. Live video can
 // spend fewer bits on still scenes. Synthetic capacity tests stay fixed-rate.
-export function liveRateOptions(relay: boolean, kbps: number) {
+export function liveRateOptions(enhanced: boolean, kbps: number) {
   return [
-    ...(relay ? ['-crf', '18'] : ['-b:v', kbps + 'k']),
+    ...(enhanced ? ['-crf', '18'] : ['-b:v', kbps + 'k']),
     '-maxrate', kbps + 'k', '-bufsize', kbps * 2 + 'k',
   ];
 }
@@ -131,7 +132,7 @@ function levelForBudget(level: number, budgetKbps: number) {
   return level;
 }
 const UPLOAD_SHARE = 0.8;
-/** Direct splits the saved upload budget. Relay learns independently from confirmed video. */
+/** Relay v2 learns from confirmed video. Legacy uploads use the supplied budget. */
 export function planStreamStart(quality: StreamQuality, uploadMbps: number, copies: number,
   relayMeasurements?: readonly { height?: number; videoKbps: number; encodedKbps?: number }[], enhanced = false, saved?: StableRate) {
   const budget = uploadMbps > 0 ? uploadMbps * 1000 * UPLOAD_SHARE : Infinity;
@@ -178,9 +179,9 @@ const UPLOAD_HEADROOM = 0.6;
 const STALL_MS = 15_000;
 /** At the lowest quality a trickle of data can keep the socket alive while
  * the queue grows indefinitely. Discard stale video, spacing out retries. */
-const FLOOR_BACKLOG_S = 15;
+const FLOOR_BACKLOG_S = 30;
 const FLOOR_RECOVERY_MS = 30_000;
-const RECOVERY_WINDOW_MS = 90_000;
+const MAX_DIRECT_QUEUE_MS = 60_000;
 const SAMPLE_MS = 10_000;
 const FPS = 30;
 /** No video from the display for this long ends the encoder (the platforms see the stream drop). */
@@ -245,7 +246,8 @@ type Pusher = {
    * otherwise batch everything waiting into one big write and only count it gone
    * once all of it is, so how fast the upload really goes would show only in jumps.)
    */
-  queue: Buffer[];
+  queue: { buf: Buffer; at: number }[];
+  writingSince?: number;
   queuedBytes: number;
   writing: boolean;
   /** Bytes queued for this pusher process; minus what's still queued = what it took. */
@@ -258,7 +260,7 @@ type Pusher = {
 };
 
 type Run = {
-  flushingTo?: RelayClient;
+  flushingTo?: Pick<RelayClient, 'write'>;
   replacing?: boolean;
   preset: string;
   session: string;
@@ -385,6 +387,13 @@ export class Streamer {
   private fastPreset = false;
   private pressureSamples = 0;
   private adaptive?: RelayBitrate;
+  private direct?: DirectBitrate;
+  private directChangeAt = 0;
+
+  stableDirectRate() {
+    const d = this.direct;
+    return this.on && d?.stable ? { ...d.stable, copies: d.plan.copies } : undefined;
+  }
 
   stableRelayRate() {
     return this.on ? this.adaptive?.stable : undefined;
@@ -460,7 +469,7 @@ export class Streamer {
       : `FFmpeg could not start: ${err.message}`;
   }
 
-  start(quality: StreamQuality, plan = planStreamStart(quality, 0, 1), relay?: RelayClient) {
+  start(quality: StreamQuality, plan: ReturnType<typeof planStreamStart> & { ceiling?: number } = planDirectStart(quality, 0, 1), relay?: RelayClient) {
     this.stopAll();
     this.on = true;
     this.relay = relay;
@@ -469,9 +478,12 @@ export class Streamer {
     this.relayBehindSince = undefined;
     this.fastPreset = false;
     this.pressureSamples = 0;
-    this.levels = relay?.lanes ? (plan.height === 1080 ? FULL_HD : HD) : LEVELS;
-    this.topLevel = relay?.lanes ? 0 : TOP_LEVEL[quality];
-    this.level = plan.level;
+    this.directChangeAt = 0;
+    this.direct = relay ? undefined : new DirectBitrate(plan.ceiling === undefined
+      ? planDirectStart(quality, 0, plan.copies) : { ...plan, ceiling: plan.ceiling });
+    this.levels = this.direct?.levels ?? (relay?.lanes ? (plan.height === 1080 ? FULL_HD : HD) : LEVELS);
+    this.topLevel = relay?.lanes || this.direct ? 0 : TOP_LEVEL[quality];
+    this.level = this.direct?.plan.level ?? plan.level;
     this.adaptive = relay?.lanes ? new RelayBitrate(this.levels) : undefined;
     this.floorWarned = false;
     this.newRecordingWanted = undefined;
@@ -493,7 +505,7 @@ export class Streamer {
       this.checkUpload();
       if (Date.now() - this.sampledAt >= SAMPLE_MS) this.sample(true);
     }, 2_000);
-    this.log(`on at ${plan.height}p, ${plan.videoKbps} kbps ${relay ? 'to relay' : 'per destination'}`);
+    this.log(`on at ${this.levels[this.level].height}p, ${this.levels[this.level].videoKbps} kbps ${relay ? 'to relay' : 'per destination'}`);
   }
 
   stop() {
@@ -587,7 +599,7 @@ export class Streamer {
       // A lookahead encoder holds frames after the last input write. Drain
       // them under their original generation before starting the next one.
       const prior = this.run;
-      if (prior && this.relay?.enhanced) {
+      if (prior && (this.direct || this.relay?.enhanced)) {
         if (prior.replacing) return { ok: false, busy: true };
         prior.replacing = true;
         await new Promise<void>(resolve => {
@@ -724,7 +736,7 @@ export class Streamer {
     const hostCpuPct = total > 0 ? Math.round(100 * (1 - (cpu.idle - this.cpu.idle) / total)) : undefined;
     // Ignore startup and brief CPU spikes. Switch once for this broadcast,
     // leaving lookahead and B-frames enabled even on the lighter preset.
-    if (watchCpu && run && !run.replacing && this.relay?.enhanced && !this.fastPreset &&
+    if (watchCpu && run && !run.replacing && (this.direct || this.relay?.enhanced) && !this.fastPreset &&
         !this.newRecordingWanted && ms >= SAMPLE_MS && now - run.startedAt >= SAMPLE_MS) {
       const loaded = (hostCpuPct ?? 0) >= 85;
       this.pressureSamples = loaded ? this.pressureSamples + 1 : 0;
@@ -909,18 +921,35 @@ export class Streamer {
       p.samples.push({ at: now, taken: p.written - queued, queued });
       trimSamples(p.samples, now);
       const rate = rateOf(p.samples.map((x) => ({ at: x.at, n: x.taken })));
-      p.behind = queued / Math.max(made ?? nominal, nominal / 4);
+      // Use the oldest write's actual age, even across a bitrate change.
+      const oldest = p.writingSince ?? p.queue[0]?.at;
+      p.behind = oldest === undefined ? 0 : Math.max(0, now - oldest) / 1000;
       if (p.behind < SATURATED_S) p.behindSince = undefined;
       else p.behindSince ??= now;
       p.sendKbps = rate !== undefined ? Math.round((rate * 8) / 1000) : undefined;
       live.push(p);
     }
-    if (this.newRecordingWanted || made === undefined) return;
+    const direct = this.direct;
+    if (!direct || this.newRecordingWanted || run.replacing) return;
+    const current = this.levels[this.level].videoKbps;
+    const healthy = live.length > 0 && live.length === direct.plan.copies && now - this.lastChunkAt < 3000 &&
+      live.every(p => (p.behind ?? 0) < 1 && now - p.lastProgressAt < 3000 && (p.sendKbps ?? 0) >= current * 0.8);
+    if (direct.observe(now, this.level, healthy)) {
+      this.sample();
+      this.level--;
+      this.directChangeAt = now;
+      this.newRecordingWanted = 'raising Direct bitrate after sustained recovery';
+      const { height, videoKbps: targetKbps } = this.levels[this.level];
+      streamEvent('quality.restored', { height, targetKbps, previousKbps: current, mode: 'direct' });
+      this.log(`raising Direct bitrate to ${height}p at ${targetKbps} kbps`);
+      return;
+    }
+    if (made === undefined || now - this.directChangeAt < 12000) return;
     const slow = live.filter(
       (p) => (p.behind ?? 0) >= BEHIND_LIMIT_S && now - (p.behindSince ?? now) >= SUSTAINED_MS,
     );
     if (!slow.length) return;
-    if (this.level === LEVELS.length - 1) {
+    if (this.level === this.levels.length - 1) {
       for (const p of slow) {
         if ((p.behind ?? 0) < FLOOR_BACKLOG_S) continue;
         if (p.lastRecoveryAt !== undefined && now - p.lastRecoveryAt < FLOOR_RECOVERY_MS) continue;
@@ -932,15 +961,13 @@ export class Streamer {
         return;
       }
     }
-    // A single bad route or a hung socket can block FFmpeg even on a fast link.
-    // Flush that copy first, without restarting the other destination.
-    const isolated = live.some((p) => (p.behind ?? 0) < SATURATED_S);
-    for (const p of slow) {
-      if (now - p.lastProgressAt > SUSTAINED_MS || (isolated && now - (p.lastRecoveryAt ?? 0) > RECOVERY_WINDOW_MS)) {
-        this.reconnect(p);
-        return;
-      }
-    }
+    // Don't discard a slow destination's queued frames just because the other
+    // one is healthy. An actual stall is handled independently above.
+    // Let a shrinking backlog drain before cutting the rate again.
+    if (slow.every(p => {
+      const prior = p.samples.filter(x => now - x.at >= SUSTAINED_MS).at(-1);
+      return prior && p.queuedBytes < prior.queued;
+    })) return;
     const since = Math.min(...live.map((p) => p.behindSince ?? now));
     // Distinguish the destinations triggering a reduction from the other
     // copies sharing the encoder. Pipe input is not a network speed test.
@@ -962,8 +989,8 @@ export class Streamer {
     // Bytes accepted by FFmpeg are only a proxy for throughput. Bound each
     // reduction so a brief dip cannot send a 720p stream straight to 360p.
     const fits = perCopy * UPLOAD_HEADROOM;
-    const target = LEVELS.findIndex((l, i) => i > this.level && levelKbps(l) <= fits);
-    const next = Math.min(this.level + 2, target < 0 ? LEVELS.length - 1 : target);
+    const target = this.levels.findIndex((l, i) => i > this.level && levelKbps(l) <= fits);
+    const next = Math.min(this.level + 2, target < 0 ? this.levels.length - 1 : target);
     if (next <= this.level && this.floorWarned) return;
     const details = destinations
       .map((d) => `${d.platform} ${d.behindSeconds}s queued (${d.pusherInputKbps} kbps into FFmpeg)${d.triggered ? ' [slow]' : ''}`)
@@ -976,8 +1003,10 @@ export class Streamer {
       return;
     }
     this.sample();
+    direct.reduced(now);
+    this.directChangeAt = now;
     this.level = next;
-    const l = LEVELS[next];
+    const l = this.levels[next];
     streamEvent('quality.reduced', { height: l.height, targetKbps: l.videoKbps, ...pressure });
     this.log(`${details} — lowering to ${l.height}p at ${l.videoKbps} kbps`);
     this.newRecordingWanted = 'lowering the quality to fit the upload';
@@ -988,19 +1017,12 @@ export class Streamer {
     this.stopEncoder();
     this.relay?.newRecording();
     this.newRecordingWanted = undefined;
-    // A new recording starts its timestamps from zero, so the pushers
-    // reconnect with it rather than splice it onto the old one.
-    for (const p of this.pushers.values()) {
-      if (!p.dest) continue;
-      // Video still waiting to upload is late anyway: drop it rather than send it first.
-      this.stopPusher(p, p.queuedBytes > 1024 * 1024);
-      if (p.retryTimer) clearTimeout(p.retryTimer);
-      p.retryTimer = null;
-      p.status = { ...p.status, state: 'idle', message: undefined, liveSince: undefined };
-    }
+    // Direct keeps the RTMPS publishers alive. Each new transport stream
+    // signals a discontinuity and the publisher joins its clock to the last.
+    const enhanced = !!this.direct || !!this.relay?.enhanced;
     const q = this.levels[this.level];
     const kbps = q.videoKbps;
-    const options = encoderOptions(!!this.relay?.enhanced, this.fastPreset);
+    const options = encoderOptions(enhanced, this.fastPreset);
     const args = [
       '-hide_banner',
       '-loglevel', 'error',
@@ -1016,7 +1038,7 @@ export class Streamer {
       '-c:v', 'libx264',
       ...options,
       '-profile:v', 'high',
-      ...liveRateOptions(!!this.relay?.enhanced, kbps),
+      ...liveRateOptions(enhanced, kbps),
       '-g', String(FPS * 2),
       '-keyint_min', String(FPS * 2),
       '-sc_threshold', '0',
@@ -1024,6 +1046,7 @@ export class Streamer {
       '-b:a', `${q.audioKbps}k`,
       '-ar', '48000',
       '-ac', '2',
+      ...(this.direct ? ['-mpegts_flags', '+initial_discontinuity'] : []),
       '-f', 'mpegts',
       '-progress', 'pipe:2',
       '-nostats',
@@ -1039,7 +1062,7 @@ export class Streamer {
     this.sampledAt = run.startedAt;
     this.cpu = cpuTotals();
     streamEvent('encoder.start', { height: q.height, targetKbps: kbps, silentAudio, preset: run.preset,
-      bFrames: this.relay?.enhanced ? 2 : 0, crf: this.relay?.enhanced ? 18 : undefined });
+      bFrames: enhanced ? 2 : 0, crf: enhanced ? 18 : undefined });
     this.log(
       `encoder started (${q.height}p at ${kbps} kbps${silentAudio ? ', no mic: silent audio' : ''}, recording ${session.slice(0, 8)})`,
     );
@@ -1115,11 +1138,13 @@ export class Streamer {
       if (!p.proc) return;
     }
     if (!p.proc.stdin.writable) return;
-    if (p.queuedBytes > PUSHER_BACKLOG_BYTES) {
-      this.reconnect(p);
+    const at = Date.now();
+    const oldest = p.writingSince ?? p.queue[0]?.at ?? at;
+    if (p.queuedBytes + buf.length > PUSHER_BACKLOG_BYTES || at - oldest > MAX_DIRECT_QUEUE_MS) {
+      this.reconnect(p, 'backlog');
       return;
     }
-    p.queue.push(buf);
+    p.queue.push({ buf, at });
     p.queuedBytes += buf.length;
     p.peakQueuedBytes = Math.max(p.peakQueuedBytes, p.queuedBytes);
     p.written += buf.length;
@@ -1129,11 +1154,14 @@ export class Streamer {
   /** Hands the next queued piece to the pusher once it has taken the last one. */
   private pumpPusher(p: Pusher, proc: ChildProcessWithoutNullStreams) {
     if (p.writing || p.proc !== proc || !proc.stdin.writable) return;
-    const buf = p.queue.shift();
-    if (!buf) return;
+    const piece = p.queue.shift();
+    if (!piece) return;
+    const { buf, at } = piece;
+    p.writingSince = at;
     p.writing = true;
     proc.stdin.write(buf, () => {
       if (p.proc !== proc) return; // stopped or replaced meanwhile
+      p.writingSince = undefined;
       p.writing = false;
       p.queuedBytes -= buf.length;
       this.pumpPusher(p, proc);
@@ -1143,6 +1171,7 @@ export class Streamer {
   private clearQueue(p: Pusher) {
     p.queue = [];
     p.queuedBytes = 0;
+    p.writingSince = undefined;
     p.writing = false;
   }
 
@@ -1157,8 +1186,11 @@ export class Streamer {
       // A reconnect can start mid-GOP. Allow one complete two-second GOP
       // to find the next H.264 header and the audio stream.
       '-analyzeduration', '2500000',
+      '-dts_delta_threshold', '0.5',
       '-i', 'pipe:0',
       '-c', 'copy',
+      // AAC priming can overlap the last packet at an encoder boundary.
+      '-bsf:a', 'aac_adtstoasc,setts=ts=if(eq(N\\,0)\\,TS\\,max(TS\\,PREV_OUTDTS+1))',
       '-f', 'flv',
       '-flvflags', 'no_duration_filesize',
       '-progress', 'pipe:2',
@@ -1231,7 +1263,7 @@ export class Streamer {
       platform: p.status.id, reason, behindSeconds: p.behind, queuedBytes: p.queuedBytes,
       progressAgeMs: p.lastRecoveryAt - p.lastProgressAt, retryMs: p.retryMs,
     });
-    const problem = reason === 'backlog' ? `${Math.round(p.behind ?? 0)}s queued at minimum quality` : 'stalled';
+    const problem = reason === 'backlog' ? `${Math.round(p.behind ?? 0)}s queued` : 'stalled';
     this.log(`${p.status.label}: ${problem}, reconnecting this destination`);
     p.status = { ...p.status, state: 'retrying', message: 'Video stalled. Reconnecting…', liveSince: undefined };
     this.stopPusher(p, true);
@@ -1260,17 +1292,49 @@ export class Streamer {
       proc.kill();
     } else {
       // Let it finish what was already waiting.
-      if (proc.stdin.writable) for (const buf of rest) proc.stdin.write(buf);
+      if (proc.stdin.writable) for (const { buf } of rest) proc.stdin.write(buf);
       proc.stdin.end();
     }
     setTimeout(() => proc.kill('SIGKILL'), 3_000).unref();
+  }
+
+  // Detach only the current publishers. Flush queued packets before the
+  // encoder's delayed B-frames and wait for FFmpeg to finish before ending
+  // the platform broadcasts. Process exit cannot confirm viewer playback.
+  private async finishDirect(run: Run | null) {
+    const expected = this.direct?.plan.copies;
+    const outputs = [...this.pushers.values()].flatMap(p => {
+      const proc = p.proc;
+      if (!proc) return [];
+      p.proc = null;
+      const done = new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => proc.kill('SIGKILL'), 20000);
+        proc.once('close', code => { clearTimeout(timer); resolve(code === 0); });
+      });
+      for (const { buf } of p.queue) if (proc.stdin.writable) proc.stdin.write(buf);
+      return [{ proc, done }];
+    });
+    let flushed = true;
+    if (run) {
+      run.flushingTo = { write: buf => {
+        for (const { proc } of outputs) if (proc.stdin.writable) proc.stdin.write(buf);
+      } };
+      flushed = await new Promise<boolean>(resolve => run.encoder.once('close', code => resolve(code === 0)));
+      run.flushingTo = undefined;
+    }
+    for (const { proc } of outputs) proc.stdin.end();
+    const results = await Promise.all(outputs.map(o => o.done));
+    const complete = flushed && results.length === expected && results.every(Boolean);
+    streamEvent('direct.drain', { complete, flushed, outputs: results.length });
+    return complete;
   }
 
   private stopAll() {
     this.on = false;
     this.loopMonitor?.stop();
     this.loopMonitor = undefined;
-    const drain = this.relay ? this.finishRelay(this.relay, this.run) : undefined;
+    const drain = this.relay ? this.finishRelay(this.relay, this.run)
+      : this.direct && (this.run || this.pushers.size) ? this.finishDirect(this.run) : undefined;
     this.relay = undefined;
     this.lease = null;
     if (this.watchdog) clearInterval(this.watchdog);

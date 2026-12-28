@@ -781,10 +781,10 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
 
       <CollapsibleCard
         title="Quality"
-        summary={relay ? `${quality} · Automatic bitrate` : st?.nextStart?.copies ? `${st.nextStart.height}p · ${st.nextStart.videoKbps} kbps` : quality}
+        summary={`${quality} · Automatic bitrate`}
       >
         <fieldset className="flex flex-col gap-1.5">
-          <legend className="mb-1.5 text-sm font-medium text-theme-text-dim">{relay ? 'Relay resolution' : 'Maximum resolution'}</legend>
+          <legend className="mb-1.5 text-sm font-medium text-theme-text-dim">{relay ? 'Relay resolution' : 'Direct resolution'}</legend>
           <div className="flex gap-2">
             {(['720p', '1080p'] as const).map((q) => (
               <button
@@ -805,7 +805,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
           </div>
           <span className="text-xs text-theme-text-dim/70">{relay
             ? 'The next broadcast keeps this resolution while the bitrate adjusts to the connection.'
-            : 'Direct needs about 3.5 Mbps per platform for 720p or 5 Mbps for 1080p at full quality.'}</span>
+            : 'Direct keeps this resolution and sends one copy per platform. It lowers the bitrate if uploads fall behind and tries a higher rate after sustained recovery.'}</span>
         </fieldset>
         {relay ? (
           <StatusRow label="Bitrate" tone="ok" text="Automatic">
@@ -817,7 +817,7 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
             <UploadSpeed key={s.streamUploadMbps} saved={s.streamUploadMbps} />
           </details>
         )}
-        <StartEstimate plan={st?.nextStart} automatic={relay} />
+        <StartEstimate plan={st?.nextStart} />
       </CollapsibleCard>
     </>
   );
@@ -1054,7 +1054,7 @@ function UploadSpeed({ saved }: { saved: number }) {
     <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); update.mutate(); }}>
       <Field
         label="Measured upload speed (Mbps)"
-        hint="Direct budgets 80% of this speed across uploads. Leave blank to start at full quality."
+        hint="Optional. Direct shares 80% of this speed across platforms. Leave blank for an automatic start."
       >
         <input
           className={cn(inputCls, 'max-w-48')}
@@ -1075,12 +1075,12 @@ function UploadSpeed({ saved }: { saved: number }) {
   );
 }
 
-function StartEstimate({ plan, automatic }: { plan: StreamStatus['nextStart']; automatic: boolean }) {
+function StartEstimate({ plan }: { plan: StreamStatus['nextStart'] }) {
   if (!plan?.copies) return null;
   const perCopy = plan.copies === 1 ? 'video' : 'video per platform';
   return (
     <StatusRow
-      label={automatic ? "Starting rate" : "Next stream"}
+      label="Starting rate"
       tone={plan.overBudget ? 'bad' : 'off'}
       text={`${plan.height}p · ${plan.videoKbps} kbps ${perCopy} · about ${fmtMbps(plan.totalKbps)} total upload`}
     >
@@ -1287,7 +1287,7 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
         )}
       </div>
       <StatusRow label="Upload route" tone="off" text={s.streamMode === 'relay' ? 'Relay' : 'Direct'} />
-      <StartEstimate plan={st.nextStart} automatic={s.streamMode === 'relay'} />
+      <StartEstimate plan={st.nextStart} />
       {(yt.connected || fb.connected) && (
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className={btnSecondary} disabled={pending} onClick={checkConnections}>
@@ -1438,13 +1438,13 @@ function UploadCheck({ st }: { st: StreamStatus }) {
   const live = st.destinations.filter((d) => d.state === 'live');
   if (!live.length && !st.relay) return null;
   const behind = st.relay?.behind ?? Math.max(0, ...live.map((d) => d.behind ?? 0));
-  const what = `${q.height}p, ${st.relay ? 'up to ' : ''}${fmtMbps(q.videoKbps)}${st.relay ? ' to relay' : live.length > 1 ? ' to each platform' : ''}`;
+  const what = `${q.height}p, up to ${fmtMbps(q.videoKbps)}${st.relay ? ' to relay' : live.length > 1 ? ' to each platform' : ''}`;
   if (q.changing) {
     return (
       <StatusRow
         tone="wait"
         label="Upload"
-        text={st.relay?.protocol === 2 ? `Adjusting encoder at ${q.height}p…` : 'Switching to a lower quality. Viewers may see a brief pause.'}
+        text={`Adjusting encoder at ${q.height}p…`}
       />
     );
   }
@@ -1466,17 +1466,7 @@ function UploadCheck({ st }: { st: StreamStatus }) {
   if (!live.length) {
     return <StatusRow tone="wait" label="Upload" text={`Encoder target · ${what}`} />;
   }
-  if (st.relay?.protocol === 2) return <StatusRow tone="ok" label="Upload" text={`Automatic · ${what}`} />;
-  if (q.reduced) {
-    return (
-      <StatusRow
-        tone="ok"
-        label="Upload"
-        text={`Keeping up · ${what}. Reduced for this stream.`}
-      />
-    );
-  }
-  return <StatusRow tone="ok" label="Upload" text={`Keeping up · ${what}`} />;
+  return <StatusRow tone="ok" label="Upload" text={`Automatic · ${what}`} />;
 }
 
 /** A platform whose copy is waiting on the upload. */

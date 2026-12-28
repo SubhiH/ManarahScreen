@@ -11,6 +11,7 @@ import {
 } from './facebook';
 import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
 import { RelayClient, RelayError } from './relay';
+import { planDirectStart } from './direct-quality';
 import type { StableRate } from './relay-quality';
 import { testHeight, VideoTest, type VideoReport } from './relay-test';
 import { currentRelay, requireRelay } from './relay-settings';
@@ -161,6 +162,10 @@ function rateKey(origin: string, height: number) {
   return `stream:relay-rate:${origin}:${height}`;
 }
 
+function directRateKey(height: number, copies: number) {
+  return `stream:direct-rate:${height}:${copies}`;
+}
+
 function relayPlan(origin: string | undefined, quality: SettingsShape['streamRelayQuality'], copies: number) {
   const measurements = origin ? videoResults(origin).filter(r => !r.rates && r.phase === 'pass') : undefined;
   const saved = origin ? cacheRead<StableRate>(rateKey(origin, quality === '1080p' ? 1080 : 720))?.value : undefined;
@@ -177,15 +182,16 @@ function streamTargets(s: SettingsShape) {
   const copies = Number(youtubeApi || youtubeKey) + Number(facebookApi || facebookKey);
   const quality = s.streamMode === 'relay' ? s.streamRelayQuality : s.streamQuality;
   const plan = s.streamMode === 'relay' ? relayPlan(currentRelay()?.origin, quality, copies)
-    : planStreamStart(quality, s.streamUploadMbps, copies);
+    : planDirectStart(quality, s.streamUploadMbps, copies,
+      cacheRead<StableRate>(directRateKey(quality === '1080p' ? 1080 : 720, copies))?.value);
   return { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, quality, plan };
 }
 
 /** Throws with a message for the admin when there is nowhere to stream to. */
 export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') {
   const s = getSettings();
-  if (draining) throw new Error('The relay is finishing the previous stream. Try again in a few seconds.');
-  if (streamer.isOn() && streamer.status().relay) throw new Error('Stop the current relay stream first.');
+  if (draining) throw new Error('The previous stream is still finishing. Try again in a few seconds.');
+  if (streamer.isOn()) throw new Error('Stop the current stream first.');
   // Never resume a synthetic test as a broadcast.
   const prior = videoTest?.client;
   const relay = s.streamMode === 'relay' ? new RelayClient(requireRelay(), undefined, 8) : undefined;
@@ -198,10 +204,6 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
   }
   cancelVideoTest('Cancelled because a stream started.');
   endBroadcast();
-  if (streamer.isOn()) {
-    streamer.stop();
-    streamEvent('stream.stop', { from: 'restart' });
-  }
   const gen = ++generation;
   youtubeNote = undefined;
   facebookNote = undefined;
@@ -210,7 +212,7 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
     mode: s.streamMode,
     quality,
     uploadMbps: relay ? undefined : s.streamUploadMbps || undefined,
-    automaticBitrate: !!relay,
+    automaticBitrate: true,
     plan,
     youtube: youtubeApi ? 'account' : youtubeKey ? 'key' : s.streamYoutubeEnabled ? 'unavailable' : 'off',
     facebook: facebookApi ? 'page' : facebookKey ? 'key' : s.streamFacebookEnabled ? 'unavailable' : 'off',
@@ -329,16 +331,24 @@ function facebookDescription(title: string, subtitle: string): string {
 export function stopStream(from: 'admin' | 'schedule' | 'website') {
   generation++;
   const wasOn = streamer.isOn();
+  const direct = streamer.stableDirectRate();
   const stable = streamer.stableRelayRate();
   const origin = stable && currentRelay()?.origin;
   const drain = streamer.stop();
   saveSettings({ streamOn: false });
   if (drain) {
     draining = true;
-    void drain.then(() => {
+    void drain.then(completed => {
       endBroadcast();
       draining = false;
-      if (stable && origin && streamer.drainResult()?.result === 'drained') {
+      if (direct && completed === true) {
+        try {
+          cacheWrite(directRateKey(direct.height, direct.copies), direct);
+          streamEvent('quality.saved', { mode: 'direct', height: direct.height, videoKbps: direct.videoKbps, copies: direct.copies });
+        } catch {
+          streamEvent('quality.save_failed', { mode: 'direct' });
+        }
+      } else if (stable && origin && streamer.drainResult()?.result === 'drained') {
         try {
           cacheWrite(rateKey(origin, stable.height), stable);
           streamEvent('quality.saved', { height: stable.height, videoKbps: stable.videoKbps });
