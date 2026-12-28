@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMuseSettingsRefresh } from '@/hooks/useMuseSettingsRefresh';
+import { useQuery, useMutation } from '@tanstack/react-query';
 import { Monitor, Radio } from 'lucide-react';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
@@ -79,6 +80,11 @@ export default function PresentationsTab({ s, save }: {
   const status = useQuery({ queryKey: ['presentations'], queryFn: api.adminPresentations,
     refetchInterval: 3000, enabled: enabled && !!s.websiteStreamKey });
   const info = status.data;
+  useMuseSettingsRefresh(info?.controlsRevision);
+  const visibility = useMutation({
+    mutationFn: ({ id, visible }: { id: number; visible: boolean }) => api.adminPresentationVisible(id, visible),
+    onSuccess: () => status.refetch(),
+  });
   const view: PresentationView = {
     url: '', main: s.presentationMain, corner: s.presentationCorner, scale,
     layout: s.presentationLayout, online: s.presentationOnline,
@@ -124,11 +130,18 @@ export default function PresentationsTab({ s, save }: {
           {info?.talks.map(t => (
             <div key={t.id} className="flex flex-wrap justify-between gap-2">
               <strong>{t.title}</strong>
-              <span className="text-theme-text-dim">{t.state === 'live' ? `Showing slide ${t.slide} of ${t.pages}`
+              <span className="text-theme-text-dim">{t.state === 'live' ? `${t.hidden ? 'Hidden · slide' : 'Showing slide'} ${t.slide} of ${t.pages}`
                 : t.state === 'ended' ? 'Ended' : t.processing ? 'Preparing slides…' : t.pages ? `Ready · ${t.pages} slides` : 'Waiting for slides'}</span>
+              {t.state === 'live' && <button className="font-medium text-theme-accent" disabled={visibility.isPending}
+                onClick={() => visibility.mutate({ id: t.id, visible: t.hidden })}>
+                {t.hidden ? 'Show presentation' : 'Hide presentation'}
+              </button>}
               {t.problem && <span className="text-amber-400">{t.problem}</span>}
             </div>
           ))}
+          {visibility.error && <p role="alert" className="text-red-400">{visibility.error.message}</p>}
+          {info?.talks.some(t => t.state === 'live') &&
+            <p className={hint}>Hiding keeps the speaker connected. The monitor returns to its usual display and any live broadcast returns to the camera.</p>}
           {info?.lastOk && !info.talks.length && <p className={hint}>No upcoming presentations.</p>}
         </div>}
       </section>

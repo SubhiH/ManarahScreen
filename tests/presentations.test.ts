@@ -153,13 +153,23 @@ test('speaker control prepares a PDF, resends missing pictures, resumes after di
   assert.deepEqual(reports[0].accepts, ['pdf', 'image', 'google_slides']);
   assert.deepEqual(pictures[0], pictures[2]);
   assert.equal((await sharp(pictures[0]).metadata()).width, 960);
+  assert.equal(pc.visibility(), null);
+  assert.throws(() => pc.setVisible(true), /No presentation/);
   command('start');
   await until(() => pc.active()?.name === '1.jpg');
   assert.equal((await sharp(await readFile(pc.active()!.file)).metadata()).width, 1920);
   command('goto', 3);
   await until(() => messages.some(m => m.type === 'refused'));
+  assert.equal(pc.visibility(), true);
+  pc.setVisible(false);
+  assert.equal(pc.active(), null);
+  assert.equal(pc.visibility(), false);
   command('goto', 2);
-  await until(() => pc.active()?.name === '2.jpg');
+  await until(() => pc.status().talks[0].slide === 2);
+  assert.equal(pc.active(), null);
+  assert.deepEqual(position, { id: 7, revision: 3, slide: 2, ended: false, hidden: true });
+  pc.setVisible(true);
+  assert.equal(pc.active()?.name, '2.jpg');
   assert.deepEqual(position, { id: 7, revision: 3, slide: 2, ended: false });
   socket!.terminate();
   await until(() => messages.filter(m => m.type === 'hello').length === 2 && pc.status().connected);
@@ -167,7 +177,8 @@ test('speaker control prepares a PDF, resends missing pictures, resumes after di
   command('end');
   await until(() => !pc.status().talks.length);
   assert.equal(position, null);
-  assert.deepEqual(changes.slice(0, 3), ['1.jpg', '2.jpg', undefined]);
+  assert.equal(pc.visibility(), null);
+  assert.deepEqual(changes, ['1.jpg', undefined, undefined, '2.jpg', undefined]);
   assert.equal(pc.active(), null);
 });
 

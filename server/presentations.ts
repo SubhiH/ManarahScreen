@@ -11,10 +11,10 @@ type Remote = { url: string; ticket: string };
 type CheckIn = { serverTime: string; remote: Remote | null; talks: Talk[] };
 type Entry = {
   talk: Talk; deck?: Deck; state: 'waiting' | 'starting' | 'live' | 'ended';
-  slide: number; at?: string; job?: AbortController; error?: string; retryAt?: number;
+  slide: number; hidden?: boolean; at?: string; job?: AbortController; error?: string; retryAt?: number;
 };
 type Command = { id: string; talk: number; action: 'start' | 'goto' | 'end'; slide?: number };
-export type Position = { id: number; revision: number; slide: number; ended: boolean } | null;
+export type Position = { id: number; revision: number; slide: number; hidden?: boolean; ended: boolean } | null;
 const local = (u: URL) => ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
 const remove = (deck?: Deck) => deck && void rm(deck.dir, { recursive: true, force: true }).catch(() => {});
 
@@ -82,12 +82,26 @@ export class Presentations {
   status() {
     return { connected: this.ready, lastOk: this.lastOk, error: this.problem,
       talks: [...this.entries.values()].map(e => ({ id: e.talk.id, title: e.talk.title, slide: e.slide,
-        state: e.state, pages: e.deck?.pages, processing: !!e.job, problem: e.error })) };
+        hidden: !!e.hidden, state: e.state, pages: e.deck?.pages, processing: !!e.job, problem: e.error })) };
+  }
+
+  // Hiding a talk keeps the speaker paired. Page turns still update the
+  // saved position, and a subsequent talk starts visible.
+  visibility() {
+    const e = this.current();
+    return e?.state === 'live' ? !e.hidden : null;
+  }
+
+  setVisible(visible: boolean) {
+    const e = this.current();
+    if (e?.state !== 'live' || !e.deck) throw new Error('No presentation is active.');
+    e.hidden = !visible;
+    this.show(e, e.slide);
   }
 
   active() {
     const e = this.current();
-    if (e?.state !== 'live' || !e.deck) return null;
+    if (e?.state !== 'live' || !e.deck || e.hidden) return null;
     const name = e.slide + '.jpg';
     return { id: e.talk.id, version: e.deck.pagesVersion, name, file: path.join(e.deck.dir, name) };
   }
@@ -204,6 +218,7 @@ export class Presentations {
       e.job = undefined;
       const resume = this.position?.id === id && this.position.revision === source.revision && !this.position.ended;
       if (e.deck && !this.current() && (e.talk.status === 'live' || resume)) {
+        e.hidden = resume && this.position?.hidden;
         this.show(e, resume ? Math.min(e.deck.pages, this.position!.slide) : 1);
       } else if (e.state === 'starting') {
         if (e.deck) this.show(e, 1);
@@ -274,7 +289,7 @@ export class Presentations {
     e.state = 'live';
     e.slide = slide;
     e.at ??= new Date(this.now()).toISOString();
-    this.remember({ id: e.talk.id, revision: e.deck!.revision, slide, ended: false });
+    this.remember({ id: e.talk.id, revision: e.deck!.revision, slide, ended: false, ...(e.hidden ? { hidden: true } : {}) });
     this.changed();
   }
 

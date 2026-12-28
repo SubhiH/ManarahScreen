@@ -1,8 +1,12 @@
+import { currentRelay } from './relay-settings';
+import { screenControls, validateControls } from './screen-controls';
 import { DateTime } from 'luxon';
 import { streamEvent, streamFailure } from './stream-log';
 import { cacheRead, cacheWrite, getSettings, saveSettings } from './db';
 import {
   goLive,
+  relayDraining,
+  relayTestActive,
   rebaselineStreamSchedule,
   setStreamTitle,
   stopStream,
@@ -24,6 +28,8 @@ import { parseOneOffSlot, STREAM_SUBTITLE_MAX, STREAM_TITLE_MAX } from './stream
  * - Start / stop: acted on once each (the ids are remembered before acting, so
  *   a restart can't repeat one), like pressing Go live / Stop in Admin; the
  *   result is reported on the next check-in, which follows straight away.
+ * - Screen preferences use the same command list, permissions and receipts.
+ *   See MUSE_SCREEN_CONTROLS.md for the website contract.
  * - Schedule: the website's whole list replaces our copy on every answer. It's
  *   kept apart from the Admin schedule and followed the same way, and the last
  *   list stays in use while the website or the internet is down.
@@ -62,6 +68,7 @@ export type WebsiteRequest = {
 
 let state: { lastOkAt?: number; error?: string; keyRejected?: boolean } = {};
 let recent: WebsiteRequest[] = [];
+let controlsRevision = 0;
 let warnedZone: string | undefined;
 let timer: NodeJS.Timeout | null = null;
 let started = false;
@@ -70,8 +77,22 @@ let again = false;
 
 /* ---------- the check-in loop ---------- */
 
-export function startWebsiteStream() {
+type PresentationBridge = {
+  visibility: () => boolean | null;
+  settingsChanged: (enabledChanged: boolean, visible?: boolean) => void;
+};
+let presentation: PresentationBridge;
+
+function context() {
+  return {
+    live: streamer.isOn(), draining: relayDraining(), testing: relayTestActive(),
+    relayConfigured: !!currentRelay(), presentationVisible: presentation.visibility(),
+  };
+}
+
+export function startWebsiteStream(bridge: PresentationBridge) {
   if (started) return;
+  presentation = bridge;
   started = true;
   schedule(0);
 }
@@ -117,7 +138,8 @@ async function run() {
 
 /** One check-in. Returns true when it acted on a request, so the result goes back straight away. */
 async function checkIn(): Promise<boolean> {
-  const { websiteStreamUrl: url, websiteStreamKey: key, timezone } = getSettings();
+  const settings = getSettings();
+  const { websiteStreamUrl: url, websiteStreamKey: key, timezone } = settings;
   if (!key) {
     state = {};
     return false;
@@ -133,7 +155,10 @@ async function checkIn(): Promise<boolean> {
         // Cloudflare, in front of the website, blocks some default user agents.
         'User-Agent': 'ManarahScreen/1.0',
       },
-      body: JSON.stringify({ live: streamer.isOn(), message: stateMessage(), results: sent }),
+      body: JSON.stringify({
+        live: streamer.isOn(), message: stateMessage(), results: sent,
+        controls: screenControls(settings, context()),
+      }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (e) {
@@ -165,6 +190,10 @@ async function checkIn(): Promise<boolean> {
     return false;
   }
 
+  // A response from a website that Admin disconnected cannot change this PC.
+  const current = getSettings();
+  if (current.websiteStreamUrl !== url || current.websiteStreamKey !== key) return false;
+
   // The results just sent are saved now, or the website will never accept them.
   if (sent.length) {
     const ids = new Set(sent.map((r) => r.id));
@@ -175,7 +204,7 @@ async function checkIn(): Promise<boolean> {
     console.warn(`[website] the website's times are in ${data.timeZone}, but this screen uses ${timezone}`);
   }
   if (Array.isArray(data.schedule)) applySchedule(data.schedule);
-  const acted = Array.isArray(data.commands) ? await handleCommands(data.commands) : false;
+  const acted = Array.isArray(data.commands) ? await handleCommands(data.commands, data.serverTime, url, key) : false;
   if (state.error) {
     streamEvent('website.recovered');
     console.log('[website] checking in again');
@@ -223,12 +252,15 @@ function applySchedule(raw: unknown[]) {
   }
 }
 
-/* ---------- start / stop now ---------- */
+/* ---------- immediate commands ---------- */
 
-async function handleCommands(raw: unknown[]): Promise<boolean> {
+async function handleCommands(raw: unknown[], serverTime: unknown, url: string, key: string): Promise<boolean> {
   let acted = false;
-  const allowed = getSettings().websiteStreamEnabled;
+  const received = Date.now();
+  const server = typeof serverTime === 'string' ? Date.parse(serverTime) : NaN;
   for (const item of raw) {
+    const settings = getSettings();
+    if (settings.websiteStreamKey !== key || settings.websiteStreamUrl !== url) break;
     const c = (item ?? {}) as Record<string, unknown>;
     if (!isId(c.id)) continue;
     const handled = cacheRead<CommandId[] | null>(HANDLED_KEY)?.value ?? [];
@@ -239,11 +271,16 @@ async function handleCommands(raw: unknown[]): Promise<boolean> {
     const action = String(c.action ?? '');
     const title = clean(c.title, STREAM_TITLE_MAX);
     const by = typeof c.requestedBy === 'string' ? c.requestedBy.trim().slice(0, 80) : undefined;
-    const r = allowed
-      ? await act(action, title, clean(c.subtitle, STREAM_SUBTITLE_MAX))
-      : { status: 'failed' as const, message: CONTROL_OFF };
+    const now = Number.isFinite(server) ? server + Date.now() - received : Date.now();
+    const needsExpiry = action === 'configure' || action === 'start_configured';
+    const expired = (needsExpiry || c.expiresAt !== undefined) &&
+      !(typeof c.expiresAt === 'string' && Date.parse(c.expiresAt) > now);
+    const r = !settings.websiteStreamEnabled
+      ? { status: 'failed' as const, message: CONTROL_OFF }
+      : expired ? { status: 'failed' as const, message: 'The request has expired or lacks a valid expiry.' }
+      : await act(action, title, clean(c.subtitle, STREAM_SUBTITLE_MAX), c.settings);
     const message = r.message.slice(0, MESSAGE_MAX);
-    streamEvent('website.command', { action: action === 'start' || action === 'stop' ? action : 'unknown', status: r.status });
+    streamEvent('website.command', { action: ['start', 'stop', 'configure', 'start_configured'].includes(action) ? action : 'unknown', status: r.status });
     cacheWrite(OUTBOX_KEY, [...outbox(), { id: c.id, status: r.status, message }].slice(-OUTBOX_MAX));
     recent = [
       { id: c.id, action, title, requestedBy: by, at: Date.now(), status: r.status, message },
@@ -254,19 +291,34 @@ async function handleCommands(raw: unknown[]): Promise<boolean> {
   return acted;
 }
 
-/** Acts on one request, like the Go live / Stop buttons; never throws. */
+/** Validate the whole patch before saving. Only an explicit start action may go live. */
 async function act(
   action: string,
   title: string,
   subtitle: string,
+  settings: unknown,
 ): Promise<{ status: Result['status']; message: string }> {
+  let applied = '';
   try {
+    if (action === 'configure' || action === 'start_configured') {
+      const { patch, visible, message } = validateControls(settings, context(), action === 'start_configured');
+      const before = getSettings();
+      const after = Object.keys(patch).length ? saveSettings(patch) : before;
+      controlsRevision++;
+      applied = message;
+      if (visible !== undefined || Object.keys(patch).some(k => k.startsWith('presentation'))) {
+        presentation.settingsChanged(before.presentationEnabled !== after.presentationEnabled, visible);
+      }
+      if (action === 'configure') return { status: 'done', message };
+    } else if (settings !== undefined) {
+      return { status: 'failed', message: 'Use configure or start_configured for screen settings.' };
+    }
     if (action === 'stop') {
       if (!streamer.isOn()) return { status: 'done', message: "Wasn't live" };
       stopStream('website');
       return { status: 'done', message: 'Stopped' };
     }
-    if (action !== 'start') return { status: 'failed', message: `Unknown request “${action.slice(0, 40)}”` };
+    if (action !== 'start' && action !== 'start_configured') return { status: 'failed', message: `Unknown request “${action.slice(0, 40)}”` };
     if (streamer.isOn()) {
       if (!title) return { status: 'done', message: 'Already live' };
       const warning = await setStreamTitle(title, subtitle);
@@ -280,11 +332,13 @@ async function act(
     return {
       status: 'done',
       message:
+        (applied ? applied + ' · ' : '') +
         (names.length ? `Going live on ${joinAnd(names)}` : 'Going live') +
         (o.displayOpen ? '' : ", but the display page isn't open on the display PC, so there's no video yet"),
     };
   } catch (e) {
-    return { status: 'failed', message: e instanceof Error ? e.message : String(e) };
+    const reason = e instanceof Error ? e.message : String(e);
+    return { status: 'failed', message: applied ? `Settings saved. ${reason}` : reason };
   }
 }
 
@@ -349,11 +403,16 @@ function slotEnded(slot: WebsiteSlot, zone: string): boolean {
 
 /* ---------- for Admin ---------- */
 
+export function websiteControlsRevision() {
+  return controlsRevision;
+}
+
 export function websiteStreamStatus() {
   const s = getSettings();
   // Listed even while control is off (then they aren't followed).
   const slots = s.websiteStreamKey ? (cacheRead<WebsiteSlot[] | null>(WEBSITE_SCHEDULE_KEY)?.value ?? []) : [];
   return {
+    controlsRevision,
     configured: !!s.websiteStreamKey,
     enabled: s.websiteStreamEnabled,
     lastOkAt: state.lastOkAt,

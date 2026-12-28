@@ -255,6 +255,7 @@ export type StreamStatus = {
 
 /** Start / stop / schedule requests from the masjid website. Keep in sync with server/website-stream.ts. */
 export type WebsiteStreamStatus = {
+  controlsRevision: number;
   /** A website key is saved (otherwise requests are off). */
   configured: boolean;
   /** Control from the website is switched on (off: still checks in, but refuses requests and skips its slots). */

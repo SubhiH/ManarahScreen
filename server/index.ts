@@ -74,7 +74,7 @@ import {
 import { checkYoutubeAccess, testYoutubeConnection, youtubeAuthUrl, youtubeDisconnect, YoutubeError, youtubeFinishAuth } from './youtube';
 import { facebookChoosePage, facebookConnectWithToken, facebookDisconnect, FacebookError, testFacebookConnection } from './facebook';
 import { Presentations, type Position } from './presentations';
-import { startWebsiteStream, websiteSettingsChanged, websiteStreamStatus } from './website-stream';
+import { startWebsiteStream, websiteSettingsChanged, websiteStreamStatus, websiteControlsRevision } from './website-stream';
 import { startStreamLog, streamEvent, streamFailure, streamLogDownload } from './stream-log';
 
 const app = express();
@@ -231,6 +231,14 @@ function configurePresentations() {
   sendPresentation();
 }
 
+function presentationSettingsChanged(reconnect: boolean, visible?: boolean) {
+  if (reconnect) {
+    cacheWrite(positionKey, null);
+    configurePresentations();
+  } else if (visible !== undefined) presentations?.setVisible(visible);
+  else sendPresentation();
+}
+
 app.get('/api/presentation/events', (req, res) => {
   if (!fromThisPc(req)) return void res.sendStatus(403);
   res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
@@ -245,7 +253,17 @@ app.get('/api/presentation/page/:version/:name', (req, res) => {
   res.set('Cache-Control', 'private, no-store').sendFile(a.file);
 });
 app.get('/api/admin/presentations', requireAdmin, (_req, res) => {
-  res.json(presentations?.status() ?? { connected: false, error: setupProblem, talks: [] });
+  const status = presentations?.status() ?? { connected: false, error: setupProblem, talks: [] };
+  res.json({ ...status, controlsRevision: websiteControlsRevision() });
+});
+
+app.put('/api/admin/presentations/visibility', requireAdmin, (req, res) => {
+  const { id, visible } = req.body ?? {};
+  if (typeof visible !== 'boolean' || !presentations?.status().talks.some(t => t.id === id && t.state === 'live')) {
+    return void res.status(409).json({ error: 'That presentation is no longer active.' });
+  }
+  presentations.setVisible(visible);
+  res.json({ ok: true });
 });
 
 function previewPaused() {
@@ -847,10 +865,9 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     tickStreamSchedule();
   }
   if (websiteChanged) websiteSettingsChanged(websiteConnectionChanged);
-  if (websiteConnectionChanged || before.presentationEnabled !== next.presentationEnabled) {
-    cacheWrite(positionKey, null);
-    configurePresentations();
-  } else if (Object.keys(body).some(k => k.startsWith('presentation'))) sendPresentation();
+  if (websiteConnectionChanged || Object.keys(body).some(k => k.startsWith('presentation'))) {
+    presentationSettingsChanged(websiteConnectionChanged || before.presentationEnabled !== next.presentationEnabled);
+  }
   const { adminPinHash, ...safe } = next;
   res.json(safe);
 });
@@ -1298,7 +1315,10 @@ app.listen(PORT, () => {
   // Picks a stream back up after a restart, then follows the stream schedule.
   startStreamControl();
   // Then checks the website for start / stop / schedule requests.
-  startWebsiteStream();
+  startWebsiteStream({
+    visibility: () => presentations?.visibility() ?? null,
+    settingsChanged: presentationSettingsChanged,
+  });
   // Rebuild only current decks after a restart. Never keep abandoned slides indefinitely.
   void fs.promises.rm(path.join(DATA_DIR, 'presentations'), { recursive: true, force: true })
     .catch(() => console.warn('[presentations] Could not clear old slides.'))

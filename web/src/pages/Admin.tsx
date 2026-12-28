@@ -1,3 +1,4 @@
+import { useMuseSettingsRefresh } from '@/hooks/useMuseSettingsRefresh';
 import PresentationsTab from '@/components/PresentationsTab';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -207,7 +208,10 @@ function AdminPanel() {
         {TABS.map((t) => (
           <button
             key={t.key}
-            onClick={() => setTab(t.key)}
+            onClick={() => {
+              setTab(t.key);
+              if (t.key === 'presentations' || t.key === 'stream') void settingsQ.refetch();
+            }}
             className={cn(
               'relative px-4 py-3 text-sm font-medium transition-colors',
               tab === t.key ? 'text-theme-accent' : 'text-theme-text-dim hover:text-theme-text',
@@ -3262,7 +3266,9 @@ function websiteCheck(ws?: WebsiteStreamStatus): { tone: 'ok' | 'wait' | 'bad' |
   return { tone: 'wait', summary: 'Checking…', text: 'Checking…' };
 }
 
-const REQUEST_ACTIONS: Record<string, string> = { start: 'Go live', stop: 'Stop' };
+const REQUEST_ACTIONS: Record<string, string> = {
+  start: 'Go live', stop: 'Stop', configure: 'Screen settings', start_configured: 'Configure and go live',
+};
 
 /**
  * Requests made on the masjid website: admins ask Muse (in WhatsApp) to start
@@ -3271,6 +3277,7 @@ const REQUEST_ACTIONS: Record<string, string> = { start: 'Go live', stop: 'Stop'
 function WebsiteRequestsCard({ s, save }: { s: SettingsState; save: SaveFn }) {
   const qc = useQueryClient();
   const ws = useWebsiteStream().data;
+  useMuseSettingsRefresh(ws?.controlsRevision);
   const [key, setKey] = useState(s.websiteStreamKey);
   const [url, setUrl] = useState(s.websiteStreamUrl);
   const [showKey, setShowKey] = useState(false);
@@ -3292,14 +3299,14 @@ function WebsiteRequestsCard({ s, save }: { s: SettingsState; save: SaveFn }) {
   return (
     <CollapsibleCard title="Website requests (Muse)" summary={check.summary} tone={check.tone === 'ok' && ws?.enabled ? 'ok' : check.tone === 'bad' ? 'bad' : 'off'}>
       <div className="text-sm text-theme-text-dim">
-        Admins can ask Muse in WhatsApp to start or stop the stream, or to schedule one, from anywhere. The website keeps
+        Admins can ask Muse to show or hide a presentation, change the prayer panel, choose the online picture and upload route, and start, stop or schedule a stream. The website keeps
         those requests; this PC checks for them every 15 seconds and tells the website how the stream is going. A start or
         stop from the website works like pressing Go live or Stop here. Streams scheduled there show under Stream schedule,
         and still start and stop on time if the website or the internet is down.
       </div>
       <Field
-        label="Allow starting, stopping and scheduling the stream from the website"
-        hint="When off, this PC still tells the website how the stream is going, but refuses start and stop requests straight away (they never run later) and doesn't follow streams scheduled there."
+        label="Allow Muse to control presentations and streaming from the website"
+        hint="When off, this PC still tells the website how the stream is going, but refuses all Muse commands immediately and doesn't follow streams scheduled there."
       >
         <Toggle value={s.websiteStreamEnabled} onChange={(v) => save({ websiteStreamEnabled: v })} />
       </Field>

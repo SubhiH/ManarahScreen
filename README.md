@@ -142,6 +142,8 @@ Normal **Stop stream** lets FFmpeg finish. If there is a substantial backlog, th
 
 ### From the website (Muse)
 
+The same check-in supports [Muse screen controls](MUSE_SCREEN_CONTROLS.md) when the website implements them. Admins can hide and show an active talk without disconnecting the speaker, enable or disable presentations, change whether prayer times appear, select the online picture and choose Direct or Relay before streaming. Hiding a talk restores the usual display and returns a running broadcast to the camera. Use **Show presentation** in Admin → Presentations to restore the current slide locally.
+
 Admins can ask Muse in WhatsApp to start the stream now, stop it now, or schedule it for a date and time, from anywhere. The masjid website keeps those requests. The display PC checks in with the website every 15 seconds, acts on them, and reports back how the stream is going, which Muse repeats to admins. The website's side is described in `STREAM_API.md` in the website repo.
 
 1. On the website: Admin → Settings → Muse → **Screen computer** → create the key (it starts with `micscreen_` and is shown only once).
@@ -149,7 +151,7 @@ Admins can ask Muse in WhatsApp to start the stream now, stop it now, or schedul
 
 - **Start / stop** from the website work like Go live / Stop in Admin, and win over the schedule until its next start or end. A start while already live only changes the title. Each request is acted on once, even across a restart.
 - **Scheduled streams** from the website appear under *Stream schedule* (read-only; change or cancel them on the website) and are followed like the Admin slots. The schedule switch applies to them too. The last list is kept, so they still start and stop on time if the website or the internet is down.
-- **Allow starting, stopping and scheduling the stream from the website** (on by default) switches control off without removing the key. The PC then still reports how the stream is going, but refuses start and stop requests straight away (they never run later) and doesn't follow the website's slots.
+- **Allow Muse to control presentations and streaming from the website** (on by default) switches control off without removing the key. The PC then still reports how the stream is going, but refuses incoming commands straight away (they never run later) and doesn't follow the website's slots.
 - If the website refuses the key (it was replaced or removed there), the card says so; create a new one and paste it in.
 
 ### Checks
