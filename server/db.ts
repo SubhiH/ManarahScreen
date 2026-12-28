@@ -118,6 +118,7 @@ export type SettingsShape = {
   fontScaleJumuah: number;
   fontScaleNextPrayer: number;
   presentationEnabled: boolean;
+  presentationShowPrayerTimes: boolean;
   presentationLayout: 'inset' | 'split' | 'full';
   presentationMain: 'slides' | 'camera';
   presentationCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
@@ -220,6 +221,7 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   smartSwitchThresholdDb: -50,
   streamOn: false,
   presentationEnabled: false,
+  presentationShowPrayerTimes: false,
   presentationLayout: 'inset',
   presentationMain: 'slides',
   presentationCorner: 'bottom-right',

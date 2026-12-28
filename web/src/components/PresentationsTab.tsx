@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Monitor, Radio } from 'lucide-react';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { onlineView, type PresentationView } from '@/lib/presentation';
+import { drawPrayerPanel, stageBox, type PrayerPanel } from '@/lib/presentationPrayers';
 import PresentationStage from './PresentationStage';
 
 type Settings = Awaited<ReturnType<typeof api.adminGetSettings>>;
@@ -30,6 +31,40 @@ function Choices<T extends string>({ label, value, options, select }: {
   );
 }
 
+function LayoutSample({ view }: { view: PresentationView }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const prayers = view.prayers;
+  useEffect(() => {
+    const ctx = canvas.current?.getContext('2d');
+    if (ctx && prayers) drawPrayerPanel(ctx, prayers);
+  }, [prayers]);
+  if (!prayers) return <PresentationStage view={view} sample />;
+  const { x, y, size } = stageBox(prayers);
+  return (
+    <div className="relative aspect-video">
+      <canvas aria-label="Sample prayer times" width={1920} height={1080} className="h-full w-full" ref={canvas} />
+      <div className="absolute" style={{ left: x * 100 + '%', top: y * 100 + '%', width: size * 100 + '%' }}>
+        <PresentationStage view={view} sample />
+      </div>
+    </div>
+  );
+}
+
+function samplePrayers(s: Settings): PrayerPanel {
+  return {
+    layout: s.layout, percent: s.sidebarPercent, clock: '1:15 PM', date: 'Friday, June 12',
+    rows: [
+      { label: 'Fajr', adhan: '3:28 AM', iqamah: '4:00 AM' },
+      ...((s.showSunrise || s.layout === 'flyer-board') ? [{ sunrise: true, label: 'Sunrise', adhan: '5:06 AM', iqamah: '' }] : []),
+      { label: 'Dhuhr', adhan: '12:45 PM', iqamah: '1:30 PM', current: true },
+      { label: 'Asr', adhan: '4:47 PM', iqamah: '5:15 PM' },
+      { label: 'Maghrib', adhan: '8:21 PM', iqamah: '8:26 PM' },
+      { label: 'Isha', adhan: '9:54 PM', iqamah: '10:00 PM' },
+    ],
+    friday: ['12:30 PM', '1:30 PM', '2:30 PM'].slice(0, s.jumuahCount),
+  };
+}
+
 export default function PresentationsTab({ s, save }: {
   s: Settings; save: (patch: Record<string, unknown>) => void;
 }) {
@@ -47,8 +82,10 @@ export default function PresentationsTab({ s, save }: {
   const view: PresentationView = {
     url: '', main: s.presentationMain, corner: s.presentationCorner, scale,
     layout: s.presentationLayout, online: s.presentationOnline,
+    showPrayerTimes: s.presentationShowPrayerTimes,
+    prayers: s.presentationShowPrayerTimes ? samplePrayers(s) : undefined,
   };
-  const online = onlineView(view) ?? { ...view, main: 'camera', layout: 'full' };
+  const online = onlineView(view) ?? { ...view, main: 'camera', layout: 'full', prayers: undefined };
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       <section className={panel}>
@@ -98,9 +135,23 @@ export default function PresentationsTab({ s, save }: {
       <div className="grid items-start gap-5 lg:grid-cols-2">
         <section className={panel}>
           <h3 className="flex items-center gap-2 font-semibold text-theme-accent"><Monitor size={19} /> On the monitor</h3>
-          <PresentationStage view={view} sample />
+          <LayoutSample view={view} />
+          <button role="switch" aria-checked={s.presentationShowPrayerTimes}
+            aria-label="Show prayer times" className="flex w-full items-center justify-between gap-4 text-left"
+            onClick={() => save({ presentationShowPrayerTimes: !s.presentationShowPrayerTimes })}>
+            <span>
+              <span className="block text-sm font-medium">Show prayer times</span>
+              <span className={hint}>{s.presentationShowPrayerTimes
+                ? 'Uses the slide area from your display layout.'
+                : 'The presentation uses the whole screen.'}</span>
+            </span>
+            <span className={cn('flex h-6 w-11 shrink-0 items-center rounded-full p-1',
+              s.presentationShowPrayerTimes ? 'justify-end bg-theme-accent' : 'justify-start bg-theme-text-dim')}>
+              <span className="h-4 w-4 rounded-full bg-theme-bg" />
+            </span>
+          </button>
           <Choices label="Layout" value={view.layout} select={presentationLayout => save({ presentationLayout })}
-            options={[['inset', 'Picture in picture'], ['split', 'Side by side'], ['full', 'Full screen']]} />
+            options={[['inset', 'Picture in picture'], ['split', 'Side by side'], ['full', s.presentationShowPrayerTimes ? 'Main view only' : 'Full screen']]} />
           <Choices label="Main view" value={view.main} select={presentationMain => save({ presentationMain })}
             options={[['slides', 'Presentation'], ['camera', 'Camera']]} />
           {view.layout === 'inset' && <Choices label="Inset position" value={view.corner}
@@ -115,9 +166,10 @@ export default function PresentationsTab({ s, save }: {
         </section>
         <section className={panel}>
           <h3 className="flex items-center gap-2 font-semibold text-theme-accent"><Radio size={19} /> Online during a broadcast</h3>
-          <PresentationStage view={online} sample />
+          <LayoutSample view={online} />
           <Choices label="What viewers see" value={view.online} select={presentationOnline => save({ presentationOnline })}
             options={[['camera', 'Camera only'], ['slides', 'Presentation only'], ['monitor', 'Match monitor']]} />
+          {s.presentationShowPrayerTimes && <p className={hint}>Only Match monitor includes prayer times. Viewers see a compact timetable in the same position.</p>}
           <p className={hint}>Starting a presentation never starts a broadcast. During a stream, this choice takes effect immediately and keeps the stream audio. Ending the talk returns viewers to the regular camera feed.</p>
           <p className={hint}>Both previews use sample images. Changes save automatically.</p>
         </section>

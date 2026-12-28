@@ -56,20 +56,24 @@ export default function SidebarBottom(p: DisplayProps) {
   return (
     <div ref={rootRef} className="relative flex h-full w-full select-none flex-col">
       <div className="relative flex-1 [container-type:size]">
-        <SlideCarousel slides={p.slides} />
-        <DimOverlay show={p.dim.active && !p.settings.liveMode} opacity={p.settings.dimOpacity} />
-        <PostPrayerAdhkar {...p.postAdhkar} />
-        <CountdownOverlay {...p.countdown} />
-        {(p.settings.sunriseCounterPosition === 'top-banner' ||
-          p.settings.sunriseCounterPosition === 'slide-area') && (
-          <SunriseCounter
-            show={p.sunrise.active}
-            label={p.settings.sunriseCounterLabel}
-            secondsRemaining={p.sunrise.secondsRemaining}
-            totalSeconds={p.sunrise.totalSeconds}
-            endTime={p.sunrise.endTime}
-            position={p.settings.sunriseCounterPosition === 'slide-area' ? 'slide-area' : 'top-banner'}
-          />
+        {p.presentationArea ?? (
+          <>
+            <SlideCarousel slides={p.slides} />
+            <DimOverlay show={p.dim.active && !p.settings.liveMode} opacity={p.settings.dimOpacity} />
+            <PostPrayerAdhkar {...p.postAdhkar} />
+            <CountdownOverlay {...p.countdown} />
+            {(p.settings.sunriseCounterPosition === 'top-banner' ||
+              p.settings.sunriseCounterPosition === 'slide-area') && (
+              <SunriseCounter
+                show={p.sunrise.active}
+                label={p.settings.sunriseCounterLabel}
+                secondsRemaining={p.sunrise.secondsRemaining}
+                totalSeconds={p.sunrise.totalSeconds}
+                endTime={p.sunrise.endTime}
+                position={p.settings.sunriseCounterPosition === 'slide-area' ? 'slide-area' : 'top-banner'}
+              />
+            )}
+          </>
         )}
       </div>
 

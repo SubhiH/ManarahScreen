@@ -210,6 +210,7 @@ function sendPresentation(target?: Response) {
     url: '/api/presentation/page/' + a.version + '/' + a.name,
     main: s.presentationMain, corner: s.presentationCorner, scale: s.presentationScale,
     layout: s.presentationLayout, online: s.presentationOnline,
+    showPrayerTimes: s.presentationShowPrayerTimes,
   } : null;
   const message = 'data: ' + JSON.stringify(view) + '\n\n';
   if (target) target.write(message);
@@ -778,9 +779,14 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
       return;
     }
   }
-  if ((body.presentationEnabled !== undefined && typeof body.presentationEnabled !== 'boolean') ||
-      (body.presentationScale !== undefined && (!Number.isInteger(body.presentationScale) ||
-        body.presentationScale < 15 || body.presentationScale > 45))) {
+  for (const field of ['presentationEnabled', 'presentationShowPrayerTimes'] as const) {
+    if (body[field] !== undefined && typeof body[field] !== 'boolean') {
+      res.status(400).json({ error: 'Choose on or off for presentation settings.' });
+      return;
+    }
+  }
+  if (body.presentationScale !== undefined && (!Number.isInteger(body.presentationScale) ||
+      body.presentationScale < 15 || body.presentationScale > 45)) {
     res.status(400).json({ error: 'Choose a presentation inset size from 15% to 45%.' });
     return;
   }

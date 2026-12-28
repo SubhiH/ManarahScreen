@@ -70,18 +70,22 @@ export default function TopBar(p: DisplayProps) {
       </header>
 
       <div className="relative flex-1 [container-type:size]">
-        <SlideCarousel slides={p.slides} />
-        <DimOverlay show={p.dim.active && !p.settings.liveMode} opacity={p.settings.dimOpacity} />
-        <PostPrayerAdhkar {...p.postAdhkar} />
-        <CountdownOverlay {...p.countdown} />
-        <SunriseCounter
-          show={p.sunrise.active}
-          label={p.settings.sunriseCounterLabel}
-          secondsRemaining={p.sunrise.secondsRemaining}
-          totalSeconds={p.sunrise.totalSeconds}
-          endTime={p.sunrise.endTime}
-          position={p.settings.sunriseCounterPosition}
-        />
+        {p.presentationArea ?? (
+          <>
+            <SlideCarousel slides={p.slides} />
+            <DimOverlay show={p.dim.active && !p.settings.liveMode} opacity={p.settings.dimOpacity} />
+            <PostPrayerAdhkar {...p.postAdhkar} />
+            <CountdownOverlay {...p.countdown} />
+            <SunriseCounter
+              show={p.sunrise.active}
+              label={p.settings.sunriseCounterLabel}
+              secondsRemaining={p.sunrise.secondsRemaining}
+              totalSeconds={p.sunrise.totalSeconds}
+              endTime={p.sunrise.endTime}
+              position={p.settings.sunriseCounterPosition}
+            />
+          </>
+        )}
       </div>
 
       {p.settings.jumuahCount >= 1 && (

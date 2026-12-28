@@ -52,8 +52,7 @@ export default function Display() {
     !!settingsQ.data?.smartSwitchEnabled,
     settingsQ.data?.smartSwitchThresholdDb ?? -50,
   );
-  // Sends the camera + mic to the server while the stream is on. Not from
-  // preview tabs (/?test=…), which would fight the real display for it.
+  // The speaker remote works independently of the stream.
   const [presentation, setPresentation] = useState<PresentationView | null>(null);
   const preview = !!searchParams.get('test');
   useEffect(() => {
@@ -62,7 +61,6 @@ export default function Display() {
     events.onmessage = e => setPresentation(JSON.parse(e.data));
     return () => events.close();
   }, [preview]);
-  useStreamSender(!!settingsQ.data && !preview, settingsQ.data?.liveCameraLabel ?? '', presentation);
 
   const rows = useMemo(
     () => rowsFromPayload(prayerQ.data ?? undefined),
@@ -72,6 +70,26 @@ export default function Display() {
     () => jumuahFromPayload(prayerQ.data ?? undefined),
     [prayerQ.data],
   );
+
+  const currentKey = findCurrentPrayer(rows, tz, now);
+  const matching = presentation?.showPrayerTimes && presentation.online === 'monitor';
+  const clock = matching ? now.toFormat('h:mm a') : '';
+  const date = matching ? now.toFormat('ccc, LLL d, yyyy') : '';
+  const broadcast = useMemo(() => {
+    const settings = settingsQ.data;
+    if (!settings || !presentation || !matching) return presentation;
+    return {
+      ...presentation,
+      prayers: {
+        layout: settings.layout, percent: settings.sidebarPercent, clock, date,
+        rows: rows.filter(r => settings.layout === 'flyer-board' || settings.showSunrise || r.key !== 'sunrise')
+          .map(r => ({ label: r.label, sunrise: r.key === 'sunrise', adhan: fmtTimeShort(r.adhan),
+            iqamah: r.key === 'sunrise' ? '' : fmtTimeShort(r.iqamah), current: r.key === currentKey })),
+        friday: [jumuah.j1, jumuah.j2, jumuah.j3].slice(0, settings.jumuahCount).map(fmtTimeShort),
+      },
+    };
+  }, [settingsQ.data, presentation, matching, clock, date, rows, currentKey, jumuah]);
+  useStreamSender(!!settingsQ.data && !preview, settingsQ.data?.liveCameraLabel ?? '', broadcast);
 
   // All hooks must run before any early return.
   const testStartRef = useRef<DateTime>(now);
@@ -85,19 +103,18 @@ export default function Display() {
   }
 
   const s = settingsQ.data;
-  if (presentation && !preview) {
-    return (
-      <div className="fixed inset-0 grid place-items-center bg-black">
-        <div style={{ width: 'min(100vw, 177.77778vh)' }}>
-          <PresentationStage view={presentation} cameraLabel={s.liveCameraLabel} />
-        </div>
+  const presentationArea = presentation && !preview ? (
+    <div className="absolute inset-0 grid place-items-center overflow-hidden bg-black">
+      <div style={{ width: 'min(100cqw, 177.77778cqh)' }}>
+        <PresentationStage view={presentation} cameraLabel={s.liveCameraLabel} />
       </div>
-    );
+    </div>
+  ) : undefined;
+  if (presentationArea && !presentation?.showPrayerTimes) {
+    return <div className="fixed inset-0 [container-type:size]">{presentationArea}</div>;
   }
 
   const nextAdhan = findNextAdhan(rows, tz, now);
-  const currentKey = findCurrentPrayer(rows, tz, now);
-
   const countdownActive =
     nextAdhan !== null &&
     nextAdhan.at.diff(now).as('seconds') <= s.adhanCountdownSeconds &&
@@ -153,6 +170,7 @@ export default function Display() {
   const props: DisplayProps = {
     now,
     settings: s,
+    presentationArea,
     rows,
     currentKey,
     nextKey: nextAdhan?.key ?? null,

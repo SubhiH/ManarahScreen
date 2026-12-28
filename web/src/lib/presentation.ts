@@ -1,7 +1,10 @@
+import type { PrayerPanel } from './presentationPrayers';
 import type { PublicSettings } from './types';
 
 export type PresentationView = {
   url: string;
+  showPrayerTimes?: boolean;
+  prayers?: PrayerPanel;
   layout: PublicSettings['presentationLayout'];
   main: PublicSettings['presentationMain'];
   corner: PublicSettings['presentationCorner'];
@@ -33,5 +36,6 @@ export function layers(v: PresentationView): Layer[] {
 // null preserves the regular camera stream, including any configured branding.
 export function onlineView(view: PresentationView | null): PresentationView | null {
   if (!view || view.online === 'camera') return null;
-  return view.online === 'monitor' ? view : { ...view, layout: 'full', main: 'slides' };
+  if (view.online === 'monitor') return view;
+  return { ...view, layout: 'full', main: 'slides', showPrayerTimes: false, prayers: undefined };
 }

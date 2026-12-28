@@ -98,7 +98,7 @@ export default function FlyerBoard(p: DisplayProps) {
     >
       {/* SLIDE AREA (top-left) */}
       <div className="relative overflow-hidden bg-black [container-type:size]">
-        <SlideArea {...p} />
+        {p.presentationArea ?? <SlideArea {...p} />}
       </div>
 
       {/* RIGHT PANEL — grid with weighted rows so sections fill the entire

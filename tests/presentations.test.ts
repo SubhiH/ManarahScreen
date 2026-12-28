@@ -11,6 +11,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import sharp from 'sharp';
 import { Presentations, type Position } from '../server/presentations';
 import { makeDeck } from '../server/presentation-deck';
+import { stageBox, type PrayerPanel } from '../web/src/lib/presentationPrayers';
 import { layers, onlineView, type PresentationView } from '../web/src/lib/presentation';
 
 const view: PresentationView = {
@@ -34,6 +35,29 @@ test('the local layout and the broadcast selection are independent', () => {
   assert.equal(right.source, 'slides');
   assert.deepEqual(layers({ ...view, corner: 'top-right', scale: 45 })[1],
     { source: 'camera', x: .53, y: .035, w: .45, h: .45 });
+});
+
+const panel: PrayerPanel = {
+  layout: 'sidebar-right', percent: 30, clock: '1:15 PM', date: 'Friday',
+  rows: [{ label: 'Dhuhr', adhan: '12:04 PM', iqamah: '1:30 PM' }], friday: ['1:00 PM'],
+};
+
+test('only Match monitor includes prayer times during a presentation', () => {
+  const show = { ...view, showPrayerTimes: true, prayers: panel };
+  assert.equal(onlineView(show), null);
+  assert.equal(onlineView({ ...show, online: 'slides' })?.prayers, undefined);
+  assert.equal(onlineView({ ...show, online: 'monitor' })?.prayers, panel);
+  assert.equal(onlineView({ ...view, online: 'monitor' })?.prayers, undefined);
+});
+
+test('the matching video fits the complete presentation inside the selected display layout', () => {
+  assert.deepEqual(stageBox(panel), { x: 0, y: .15, size: .7 });
+  assert.deepEqual(stageBox({ ...panel, layout: 'sidebar-bottom' }), { x: .15, y: 0, size: .7 });
+  assert.deepEqual(stageBox({ ...panel, layout: 'flyer-board', percent: 55 }), { x: 0, y: 0, size: .6 });
+  const top = stageBox({ ...panel, layout: 'top-bar' });
+  assert.equal(top.y, .12);
+  assert.equal(top.size, .8);
+  assert.equal(stageBox({ ...panel, layout: 'top-bar', friday: [] }).size, .88);
 });
 
 function samplePdf() {

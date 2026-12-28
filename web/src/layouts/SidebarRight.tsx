@@ -56,7 +56,7 @@ export default function SidebarRight(p: DisplayProps) {
   return (
     <div ref={rootRef} className="relative flex h-full w-full select-none">
       <div className="relative flex-1 [container-type:size]">
-        <SlideArea {...p} />
+        {p.presentationArea ?? <SlideArea {...p} />}
       </div>
 
       {/* Draggable divider */}

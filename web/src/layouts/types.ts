@@ -9,6 +9,8 @@ export type DisplayProps = {
   nextKey: PrayerRow['key'] | null;
   jumuah: { j1?: string; j2?: string; j3?: string };
   slides: UnifiedSlide[];
+  /** Replaces the entire carousel area, leaving the surrounding prayer panels intact. */
+  presentationArea?: React.ReactNode;
   countdown: {
     active: boolean;
     kind: 'adhan' | 'iqamah';

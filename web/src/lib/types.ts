@@ -46,6 +46,7 @@ export type PublicSettings = {
   fontScaleJumuah: number;
   fontScaleNextPrayer: number;
   presentationEnabled: boolean;
+  presentationShowPrayerTimes: boolean;
   presentationLayout: 'inset' | 'split' | 'full';
   presentationMain: 'slides' | 'camera';
   presentationCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
