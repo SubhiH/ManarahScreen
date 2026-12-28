@@ -146,6 +146,7 @@ export type StreamDestinationStatus = {
 };
 
 export type VideoReport = {
+  rates?: number[];
   height?: number; lanes?: number; parsedFrames?: number; skippedFrames?: number; recoveredChunks?: number;
   underruns?: number; peakLanes?: number; drain?: string;
   testId: string; seconds: number; videoKbps: number; at: number; phase: string; frames: number;

@@ -414,3 +414,48 @@ test('the oldest unconfirmed piece expires after a minute even under the byte li
   assert.equal('reason' in gap && gap.reason, 'time');
   assert.equal(client.pendingBytes, 0);
 });
+
+for (const pauses of [0, 1]) {
+  test(`automatic rehearsal checks delivery without publishing (${pauses} pauses)`, { timeout: 15000 }, async t => {
+    const { client, messages, pieces, send, ack } = await fixture(t, 8);
+    const plan = planStreamStart('1080p', 0, 1, [], true);
+    const trial = new VideoTest(client, 5, plan.videoKbps, plan.height, plan);
+    const received = new Set<number>();
+    let through = 0;
+    const relay = setInterval(() => {
+      for (const p of pieces) received.add(p.data.readUInt32BE(4));
+      const before = through;
+      while (received.has(through + 1)) through++;
+      if (through > before) ack(through);
+      if (!messages.some(m => m.type === 'stop')) return;
+      clearInterval(relay);
+      send({ type: 'status', framesParsed: trial.report.frames, skippedFrames: 0, abandonedChunks: 0,
+        destinations: [], buffer: { underruns: pauses, undecodableFrames: 0 } });
+      send({ type: 'stopped', result: 'complete' });
+    }, 50);
+    t.after(() => clearInterval(relay));
+    await trial.run();
+    assert.deepEqual(messages.find(m => m.type === 'destinations')?.destinations, []);
+    assert.ok(through > 0);
+    assert.deepEqual(trial.report.rates, [1800]);
+    assert.equal(trial.report.encodedBytes, trial.report.receivedBytes);
+    assert.equal(trial.report.drain, 'drained');
+    assert.equal(trial.report.underruns, pauses);
+    assert.equal(trial.report.phase, pauses ? 'fail' : 'pass', JSON.stringify(trial.report));
+  });
+}
+
+test('a real broadcast can interrupt a rehearsal without reusing its destinations', async t => {
+  const { client, messages, send } = await fixture(t, 8);
+  const plan = planStreamStart('720p', 0, 1, [], true);
+  const trial = new VideoTest(client, 300, plan.videoKbps, plan.height, plan);
+  const done = trial.run();
+  await until(() => messages.some(m => m.type === 'destinations'));
+  assert.throws(() => client.updateTargets([{ id: 'youtube', url: 'unused' }]));
+  trial.cancel('Broadcast starting.');
+  await until(() => messages.some(m => m.type === 'stop' && m.now));
+  send({ type: 'stopped', result: 'cut' });
+  await done;
+  assert.equal(trial.report.phase, 'incomplete');
+  assert.equal(trial.report.note, 'Broadcast starting.');
+});

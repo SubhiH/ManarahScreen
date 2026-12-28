@@ -413,9 +413,11 @@ export class Streamer {
   private watchdog: NodeJS.Timeout | null = null;
   private readonly ffmpeg: string;
   private readonly log: (msg: string) => void;
+  private readonly rehearsal?: { testId: string; countFrames: (delta: number) => void };
 
-  constructor(opts: { ffmpeg?: string; log?: (msg: string) => void } = {}) {
+  constructor(opts: { ffmpeg?: string; log?: (msg: string) => void; rehearsal?: Streamer['rehearsal'] } = {}) {
     this.ffmpeg = opts.ffmpeg ?? resolveFfmpeg();
+    this.rehearsal = opts.rehearsal;
     this.log = opts.log ?? ((m) => console.log(`[stream] ${m}`));
   }
 
@@ -734,6 +736,7 @@ export class Streamer {
       }
     }
     streamEvent('sample', {
+      testId: this.rehearsal?.testId,
       preset: run?.preset,
       ms,
       ...this.loopMonitor?.sample(),
@@ -1064,11 +1067,15 @@ export class Streamer {
       if (this.relay) this.relay.write(buf);
       else for (const p of this.pushers.values()) this.feedPusher(p, buf);
     });
+    let frames = 0;
     readLines(encoder.stderr, (line) => {
       // -progress reports are key=value lines; anything else is FFmpeg complaining.
       if (/^[a-z0-9_]+=/.test(line)) {
         const [k, v] = line.split('=');
-        if (k === 'fps') run.fps = Math.round(Number(v));
+        if (k === 'frame' && this.rehearsal && Number(v) > frames) {
+          this.rehearsal.countFrames(Number(v) - frames);
+          frames = Number(v);
+        } else if (k === 'fps') run.fps = Math.round(Number(v));
         else if (k === 'speed') run.speed = v?.trim();
         else if (k === 'drop_frames') run.droppedFrames = Number(v);
         else if (k === 'dup_frames') run.duplicateFrames = Number(v);

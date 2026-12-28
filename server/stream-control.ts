@@ -67,21 +67,25 @@ function finishVideoTest(active: NonNullable<typeof videoTest>) {
   }
 }
 
-export function startVideoTest(seconds: number, videoKbps: number, lanes = 8, height?: number) {
+export function startVideoTest(seconds: number, videoKbps: number, lanes = 8, height?: number, automatic = false) {
   if (lanes !== 8) throw new RelayError('Reload Admin to use the current relay test.');
-  if (![180, 1800].includes(seconds)) throw new RelayError('Choose a supported test duration.');
-  const size = testHeight(videoKbps, height);
+  if (typeof automatic !== 'boolean' || ![automatic ? 300 : 180, 1800].includes(seconds)) {
+    throw new RelayError('Choose a supported test mode and duration.');
+  }
+  const size = automatic ? undefined : testHeight(videoKbps, height);
   if (streamer.isOn() || draining || relayTestActive()) throw new RelayError('Wait for the current stream or test to finish.');
   const config = requireRelay();
   const client = new RelayClient(config, undefined, 8);
   const origin = 'https://' + new URL(config.endpoint).host;
-  const test = new VideoTest(client, seconds, videoKbps, size);
+  const plan = automatic ? relayPlan(origin, getSettings().streamRelayQuality, 1) : undefined;
+  const test = new VideoTest(client, seconds, plan?.videoKbps ?? videoKbps, size, plan);
   const timer = setTimeout(() => {
     if (videoTest === active) void test.run().finally(() => finishVideoTest(active));
   }, 5000);
   const active = { client, origin, test, timer };
   videoTest = active;
-  streamEvent('relay.video_test_scheduled', { testId: client.testId, seconds, height: size, videoKbps });
+  streamEvent('relay.video_test_scheduled', { testId: client.testId, seconds, automatic,
+    height: test.report.height, videoKbps: test.report.videoKbps });
 }
 
 export function cancelVideoTest(note = 'Cancelled by the operator.') {
@@ -157,6 +161,12 @@ function rateKey(origin: string, height: number) {
   return `stream:relay-rate:${origin}:${height}`;
 }
 
+function relayPlan(origin: string | undefined, quality: SettingsShape['streamRelayQuality'], copies: number) {
+  const measurements = origin ? videoResults(origin).filter(r => !r.rates && r.phase === 'pass') : undefined;
+  const saved = origin ? cacheRead<StableRate>(rateKey(origin, quality === '1080p' ? 1080 : 720))?.value : undefined;
+  return planStreamStart(quality, 0, Math.min(copies, 1), measurements, true, saved);
+}
+
 function streamTargets(s: SettingsShape) {
   const fb = facebookStatus();
   const yt = youtubeStatus();
@@ -165,12 +175,9 @@ function streamTargets(s: SettingsShape) {
   const youtubeApi = s.streamYoutubeEnabled && yt.connected;
   const youtubeKey = s.streamYoutubeEnabled && !!s.streamYoutubeKey.trim();
   const copies = Number(youtubeApi || youtubeKey) + Number(facebookApi || facebookKey);
-  const relay = s.streamMode === 'relay' && currentRelay();
-  const measurements = relay ? videoResults(relay.origin).filter(r => r.phase === 'pass') : undefined;
   const quality = s.streamMode === 'relay' ? s.streamRelayQuality : s.streamQuality;
-  const saved = relay ? cacheRead<StableRate>(rateKey(relay.origin, quality === '1080p' ? 1080 : 720))?.value : undefined;
-  const plan = planStreamStart(quality, s.streamUploadMbps,
-    s.streamMode === 'relay' ? Math.min(copies, 1) : copies, measurements, s.streamMode === 'relay', saved);
+  const plan = s.streamMode === 'relay' ? relayPlan(currentRelay()?.origin, quality, copies)
+    : planStreamStart(quality, s.streamUploadMbps, copies);
   return { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, quality, plan };
 }
 

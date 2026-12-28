@@ -831,10 +831,14 @@ const videoTestProfiles = [
   { height: 1080, videoKbps: 1800 }, { height: 1080, videoKbps: 3000 }, { height: 1080, videoKbps: 4500 },
 ];
 
-function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['uploadTests']>; locked: boolean }) {
+function RelayVideoCheck({ tests, locked, resolution }: {
+  tests: NonNullable<StreamStatus['uploadTests']>; locked: boolean; resolution: SettingsState['streamRelayQuality'];
+}) {
   const qc = useQueryClient();
-  const [profile, setProfile] = useState(1);
-  const [seconds, setDuration] = useState(180);
+  const [profile, setProfile] = useState(-1);
+  const [long, setLong] = useState(false);
+  const automatic = profile === -1;
+  const seconds = long ? 1800 : automatic ? 300 : 180;
   const run = useMutation({
     mutationFn: api.adminVideoTest,
     onSettled: () => qc.invalidateQueries({ queryKey: ['admin-stream'] }),
@@ -844,24 +848,28 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
     <section className="flex flex-col gap-2 border-t border-theme-border pt-3 text-sm">
       <strong>Relay video test</strong>
       <p className="text-theme-text-dim">
-        Optional fixed-rate test. Uses a test pattern without going live or changing automatic bitrate settings. Disconnect remote desktop during the countdown.
+        {automatic ? 'Automatic uses your relay resolution and adjusts the bitrate as it would during a broadcast.' :
+          'This test holds one bitrate for the entire run.'}{' '}
+        Only a test picture and tone go to the relay. No camera, microphone or publishing. Disconnect remote desktop during the countdown.
       </p>
       <div className="flex flex-wrap items-center gap-2">
         <select className={videoTestSelectCls} aria-label="Test video quality" value={profile}
           disabled={locked} onChange={e => setProfile(Number(e.target.value))}>
+          <option value={-1}>Automatic · {resolution}</option>
           {videoTestProfiles.map(({ height, videoKbps }, i) => (
             <option key={i} value={i}>{height}p · {videoKbps} kbps</option>
           ))}
         </select>
         <select className={videoTestSelectCls} aria-label="Test duration" value={seconds}
-          disabled={locked} onChange={e => setDuration(Number(e.target.value))}>
-          <option value={180}>3 minutes</option>
+          disabled={locked} onChange={e => setLong(Number(e.target.value) === 1800)}>
+          {automatic ? <option value={300}>5 minutes</option> : <option value={180}>3 minutes</option>}
           <option value={1800}>30 minutes</option>
         </select>
         {current ? <button type="button" className={btnSecondary} disabled={run.isPending}
           onClick={() => run.mutate(null)}>Cancel video test</button> :
           <button type="button" className={btnSecondary} disabled={locked || run.isPending}
-            onClick={() => run.mutate({ seconds, ...videoTestProfiles[profile] })}>Start video test in 5 seconds</button>}
+            onClick={() => run.mutate(automatic ? { seconds, automatic: true } :
+              { seconds, ...videoTestProfiles[profile] })}>Start video test in 5 seconds</button>}
       </div>
       {run.error && <span role="alert" className="text-red-400">{run.error.message}</span>}
       {current?.phase === 'waiting' && <strong role="status">Disconnect remote desktop now.</strong>}
@@ -870,15 +878,16 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
           <summary className="cursor-pointer">
             <strong className={r.phase === 'pass' ? 'text-emerald-400' : r.phase === 'fail' ? 'text-red-400' : 'text-amber-400'}>
               {r.phase.toUpperCase()}
-            </strong> · {r.height ?? 720}p · {r.videoKbps} kbps · {r.seconds / 60} min · {new Date(r.at).toLocaleString()}
+            </strong> · {r.height ?? 720}p · {r.rates ? 'Automatic' : r.videoKbps + ' kbps'} · {r.seconds / 60} min · {new Date(r.at).toLocaleString()}
           </summary>
+          {r.rates && <p>Video bitrate · {r.rates.join(' → ')} kbps</p>}
           {r.note && <p>{r.note}</p>}
           {r.parsedFrames !== undefined && (
             <p>Relay parsed {r.parsedFrames.toLocaleString()} frames · {r.skippedFrames ?? '—'} skipped
               {r.lanes ? <> · {r.peakLanes ?? 0} connections at peak · {r.recoveredChunks ?? '—'} pieces recovered · {r.underruns ?? '—'} pauses</> : null}
               {r.drain && <> · stop result {r.drain}</>}</p>
           )}
-          <p>{Math.floor(r.elapsedMs / 1000)}s · {r.frames.toLocaleString()} / {(r.seconds * 30).toLocaleString()} source frames
+          <p>{Math.floor(r.elapsedMs / 1000)}s · {r.frames.toLocaleString()} {r.rates ? 'encoded frames' : '/ ' + (r.seconds * 30).toLocaleString() + ' source frames'}
             {r.encodedKbps !== undefined && <> · encoded {fmtMbps(r.encodedKbps)} average</>}
             {r.confirmedAvgKbps !== undefined && <> · confirmed in order {fmtMbps(r.confirmedAvgKbps)} average</>}
             {r.confirmedAvgKbps === undefined && r.receiveKbps !== undefined && <> · previously reported confirmation rate {fmtMbps(r.receiveKbps)}</>}
@@ -890,7 +899,7 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
             {!!r.dropped && <> · {r.dropped} pieces discarded</>}
             {!!r.abandonedChunks && <> · {r.abandonedChunks} missing at relay</>}
             {r.catchUpMs !== undefined && <> · { (r.catchUpMs / 1000).toFixed(1) }s to finish uploading</>}</p>
-          {r.phase === 'pass' && r.encodedKbps && <p>Allow at least {(Math.ceil(Math.max(r.encodedKbps, (r.videoKbps + 128) * 1.08) / 8) / 100).toFixed(2)} Mbps sustained upload with 20% headroom.</p>}
+          {!r.rates && r.phase === 'pass' && r.encodedKbps && <p>Allow at least {(Math.ceil(Math.max(r.encodedKbps, (r.videoKbps + 128) * 1.08) / 8) / 100).toFixed(2)} Mbps sustained upload with 20% headroom.</p>}
           <p>{r.receivedBytes.toLocaleString()} / {r.encodedBytes.toLocaleString()} bytes confirmed · Test ID <code className="break-all">{r.testId}</code></p>
         </details>
       ))}
@@ -1017,7 +1026,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
           {tests && (
             <details open={testsOpen || !!tests.video} onToggle={e => setTestsOpen(e.currentTarget.open)}>
               <summary className="cursor-pointer">Test relay upload{tests.video ? ' · ' + tests.video.phase : tests.recent[0] ? ' · last result ' + tests.recent[0].phase : ''}</summary>
-              <RelayVideoCheck tests={tests} locked={locked} />
+              <RelayVideoCheck tests={tests} locked={locked} resolution={s.streamRelayQuality} />
             </details>
           )}
           {probe.data && <span className="text-emerald-400">{probe.data.message}</span>}

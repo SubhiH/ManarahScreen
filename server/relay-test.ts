@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RelayClient, RelayError } from './relay';
 import { QUEUE_MS } from './relay-v2';
-import { cpuTotals, encoderOptions, monitorUpload, resolveFfmpeg } from './stream';
+import { cpuTotals, encoderOptions, monitorUpload, planStreamStart, resolveFfmpeg, Streamer } from './stream';
 import { startLoopMonitor, streamEvent } from './stream-log';
 
 // Older Admin builds send only a bitrate. Keep those requests unambiguous.
@@ -41,6 +41,7 @@ export function videoTestArgs(seconds: number, kbps: number, relay = true, heigh
 
 type Phase = 'waiting' | 'connecting' | 'running' | 'finishing' | 'pass' | 'fail' | 'incomplete';
 export type VideoReport = {
+  rates?: number[];
   height: number; lanes: number; parsedFrames?: number; skippedFrames?: number; recoveredChunks?: number;
   underruns?: number; peakLanes?: number; drain?: string;
   testId: string; seconds: number; videoKbps: number; phase: Phase; frames: number;
@@ -55,8 +56,12 @@ export type VideoReport = {
 export class VideoTest {
   readonly report: VideoReport;
   private cancelEncoder?: () => void;
-  constructor(private client: RelayClient, seconds: number, videoKbps: number, height?: number) {
-    this.report = { height: testHeight(videoKbps, height), lanes: client.lanes, testId: client.testId, seconds, videoKbps, at: Date.now(), phase: 'waiting',
+  constructor(private client: RelayClient, seconds: number, videoKbps: number, height?: number,
+    private automatic?: ReturnType<typeof planStreamStart>) {
+    if (automatic && client.lanes !== 8) throw new RelayError('Automatic tests require eight relay connections.');
+    this.report = { height: automatic?.height ?? testHeight(videoKbps, height),
+      rates: automatic ? [automatic.videoKbps] : undefined, lanes: client.lanes,
+      testId: client.testId, seconds, videoKbps: automatic?.videoKbps ?? videoKbps, at: Date.now(), phase: 'waiting',
       frames: 0, elapsedMs: 0, encodedBytes: 0, receivedBytes: 0, peakAgeMs: 0 };
   }
 
@@ -72,9 +77,131 @@ export class VideoTest {
     this.client.abort();
   }
 
+  private capture() {
+    const r = this.report;
+    const stats = this.client.stats();
+    r.parsedFrames = stats.framesParsed;
+    r.skippedFrames = stats.skippedFrames;
+    r.recoveredChunks = stats.recoveredChunks;
+    r.underruns = stats.underruns;
+    r.peakLanes = stats.peakLanes;
+    r.peakBytes = stats.peakBytes;
+    r.peakAgeMs = Math.max(r.peakAgeMs, stats.peakAgeMs ?? 0, stats.queueAgeMs);
+    r.dropped = stats.dropped;
+    r.abandonedChunks = stats.abandonedChunks;
+    return stats;
+  }
+
+  // Drive an isolated copy of the live encoder, controller and stop sequence.
+  // Only a synthetic source is attached. connectTestVideo also forbids adding
+  // a platform, even if a broadcast command arrives during this test.
+  private async runAutomatic(plan: ReturnType<typeof planStreamStart>) {
+    const r = this.report;
+    const sender = new Streamer({ rehearsal: { testId: r.testId, countFrames: n => { r.frames += n; } } });
+    let timer: NodeJS.Timeout | undefined;
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      r.phase = 'connecting';
+      await this.client.connectTestVideo();
+      if (r.note) return;
+      sender.start(plan.height === 1080 ? '1080p' : '720p', plan, this.client);
+      const start = performance.now();
+      r.phase = 'running';
+      streamEvent('relay.video_test_start', { testId: r.testId, automatic: true, height: r.height,
+        seconds: r.seconds, videoKbps: r.videoKbps, lanes: r.lanes });
+      const sample = () => {
+        if (r.note) return;
+        const stats = this.capture();
+        if (r.phase === 'running') r.elapsedMs = Math.round(performance.now() - start);
+        r.encodedBytes = this.client.encodedBytes;
+        r.receivedBytes = stats.receivedBytes;
+        r.wireBytes = stats.wireBytes;
+        r.wireKbps5 = stats.wireKbps5;
+        r.wireKbps30 = stats.wireKbps30;
+        r.encodedKbps = Math.round(8 * r.encodedBytes / Math.max(1, r.elapsedMs));
+        const level = sender.status().quality?.videoKbps;
+        if (level && level !== r.rates!.at(-1)) r.rates!.push(level);
+        if (stats.problem || stats.resets || stats.dropped || stats.abandonedChunks) {
+          this.end('fail', stats.problem ?? 'The relay restarted or lost video.');
+          this.cancelEncoder?.();
+        }
+      };
+      timer = setInterval(sample, 1000);
+      timeout = setTimeout(() => this.cancel('The test pattern fell behind real time.'), r.seconds * 1000 + 5000);
+      let generation = 0;
+      while (!r.note && performance.now() - start < r.seconds * 1000) {
+        // Replace only the source recording when the live encoder requests a
+        // new header, just as the display does on a bitrate or preset change.
+        const session = 'test-' + (++generation);
+        const source = spawn(resolveFfmpeg(), [
+          '-nostdin', '-loglevel', 'error', '-re', '-f', 'lavfi', '-i', 'testsrc2=size=960x540:rate=30',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+          '-c:v', 'mpeg2video', '-q:v', '3', '-c:a', 'mp2', '-f', 'mpegts', 'pipe:1',
+        ], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+        this.cancelEncoder = () => source.kill('SIGKILL');
+        let seq = 0, restart = false;
+        const closed = new Promise<void>(resolve => {
+          source.once('error', () => source.stdout.destroy());
+          source.once('close', () => resolve());
+        });
+        try {
+          for await (const data of source.stdout) {
+            if (r.note || performance.now() - start >= r.seconds * 1000) break;
+            const reply = await sender.acceptChunk({ client: 'test', session, seq: seq++, hasAudio: true }, data);
+            if (!reply.ok) {
+              if (!reply.newRecording) return this.end('incomplete', 'The live encoder could not accept test video.');
+              restart = true;
+              break;
+            }
+          }
+        } finally {
+          source.kill('SIGKILL');
+          await closed;
+          this.cancelEncoder = undefined;
+        }
+        if (!restart) {
+          if (performance.now() - start < r.seconds * 1000) return this.end('incomplete', 'The test pattern stopped early.');
+          break;
+        }
+      }
+      clearTimeout(timeout);
+      if (r.note) return;
+      sample();
+      if (r.note) return;
+      if (Math.abs(r.elapsedMs - r.seconds * 1000) > 3000) {
+        return this.end('incomplete', 'The test pattern stopped early or fell behind real time.');
+      }
+      r.phase = 'finishing';
+      await sender.stop();
+      if (r.note) return;
+      sample();
+      if (r.note) return;
+      r.drain = sender.drainResult()?.result;
+      const final = this.client.stats();
+      if (r.underruns) return this.end('fail', 'The relay ran out of buffered video during the test.');
+      if (r.drain !== 'drained' || !r.encodedBytes || r.receivedBytes !== r.encodedBytes || r.peakLanes !== r.lanes ||
+          !r.frames || r.parsedFrames !== r.frames || r.skippedFrames !== 0 || r.underruns !== 0 ||
+          final.undecodableFrames !== 0 || r.abandonedChunks !== 0) {
+        return this.end('fail', 'Check confirmed bytes, frame counts, pauses and the final relay result.');
+      }
+      if (Math.abs(r.frames - r.seconds * 30) > 30) {
+        return this.end('incomplete', 'The encoder frame count differed from real time by more than one second.');
+      }
+      this.end('pass', 'All encoded frames reached the relay without reported pauses. Camera and platform playback were not tested.');
+    } catch (error) {
+      this.end('incomplete', error instanceof RelayError ? error.message : 'Could not run the automatic test. Check FFmpeg and the relay.');
+    } finally {
+      clearInterval(timer);
+      clearTimeout(timeout);
+      if (!this.client.drainResult) void this.client.abort();
+      await sender.stop();
+    }
+  }
+
   async run() {
     const r = this.report;
     if (r.note) return;
+    if (this.automatic) return this.runAutomatic(this.automatic);
     const loop = startLoopMonitor();
     let timer: NodeJS.Timeout | undefined;
     let timeout: NodeJS.Timeout | undefined;
@@ -84,19 +211,6 @@ export class VideoTest {
       r.phase = 'connecting';
       await this.client.connectTestVideo();
       if (r.note) return;
-      const capture = () => {
-        const stats = this.client.stats();
-        r.parsedFrames = stats.framesParsed;
-        r.skippedFrames = stats.skippedFrames;
-        r.recoveredChunks = stats.recoveredChunks;
-        r.underruns = stats.underruns;
-        r.peakLanes = stats.peakLanes;
-        r.peakBytes = stats.peakBytes;
-        r.peakAgeMs = Math.max(r.peakAgeMs, stats.peakAgeMs ?? 0, stats.queueAgeMs);
-        r.dropped = stats.dropped;
-        r.abandonedChunks = stats.abandonedChunks;
-        return stats;
-      };
       const { cwd, args } = videoTestArgs(r.seconds, r.videoKbps, !!r.lanes, r.height);
       const child = spawn(resolveFfmpeg(), args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       this.cancelEncoder = () => child.kill('SIGKILL');
@@ -130,7 +244,7 @@ export class VideoTest {
       const sample = () => {
         if (r.note) return;
         const now = performance.now();
-        const stats = capture();
+        const stats = this.capture();
         if (r.phase === 'running') r.elapsedMs = Math.round(now - start);
         rates(stats, now - start);
         r.encodedKbps = Math.round(8 * r.encodedBytes / Math.max(1, r.elapsedMs));
@@ -178,7 +292,7 @@ export class VideoTest {
       if (r.note) return;
       const uploadMs = performance.now() - start;
       r.catchUpMs = Math.round(uploadMs - duration);
-      rates(capture(), uploadMs);
+      rates(this.capture(), uploadMs);
       if (!this.client.connected || r.receivedBytes !== r.encodedBytes || (!r.lanes && finishAge >= 5000)) {
         return this.end('fail', 'Upload fell behind or the relay did not confirm all bytes.');
       }
@@ -186,7 +300,7 @@ export class VideoTest {
         return this.end('incomplete', 'The source did not sustain the test rate in real time.');
       }
       await this.client.stop();
-      const final = capture();
+      const final = this.capture();
       r.wireBytes = final.wireBytes ?? r.wireBytes;
       r.drain = this.client.drainResult;
       if (r.lanes && (r.peakLanes !== r.lanes || r.parsedFrames !== r.frames || r.skippedFrames ||
