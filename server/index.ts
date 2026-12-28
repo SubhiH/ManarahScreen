@@ -58,7 +58,6 @@ import {
   relayDraining,
   relayTestActive,
   streamOverview,
-  testRelayUpload,
   startVideoTest,
   cancelVideoTest,
   tickStreamSchedule,
@@ -94,7 +93,7 @@ app.get('/api/settings/public', (_req, res) => {
     masjidalPassword,
     adminPinHash,
     streamMode,
-    streamRelayV2,
+    streamRelayQuality,
     streamUploadMbps,
     streamYoutubeKey,
     streamFacebookKey,
@@ -214,8 +213,12 @@ app.get('/api/stream/state', (req, res) => {
   // Admin is looking at the preview: this display (the one on the PC) sends pictures.
   const preview = local && !previewPaused() && claimPreview(client);
   const settings = on || preview ? getSettings() : null;
-  const use720p = on && settings?.streamMode === 'relay' && settings.streamRelayV2 && streamer.status().relay?.protocol === 2;
-  res.json({ on, isSource, preview, quality: use720p ? '720p' : settings?.streamQuality,
+  let quality = settings?.streamQuality;
+  if (settings?.streamMode === 'relay') {
+    const height = on ? streamer.status().quality?.height : undefined;
+    quality = height === undefined ? settings.streamRelayQuality : height === 1080 ? '1080p' : '720p';
+  }
+  res.json({ on, isSource, preview, quality,
     overlay: settings ? streamOverlay(settings) : null });
 });
 
@@ -272,6 +275,8 @@ app.post(
     const levelHeader = req.header('x-stream-level');
     const level = levelHeader ? Number(levelHeader) : NaN;
     const sourceFps = Number(req.header('x-stream-fps'));
+    const width = Number(req.header('x-stream-width'));
+    const height = Number(req.header('x-stream-height'));
     const queueMs = Number(req.header('x-stream-queue-ms'));
     const r = await streamer.acceptChunk(
       {
@@ -279,6 +284,8 @@ app.post(
         session,
         seq,
         hasAudio: req.header('x-stream-audio') !== '0',
+        camera: seq === 0 && [width, height].every(n => Number.isInteger(n) && n > 0 && n <= 8192)
+          ? { width, height } : undefined,
         sourceFps: Number.isInteger(sourceFps) && sourceFps >= 0 && sourceFps <= 240 ? sourceFps : undefined,
         queueMs: Number.isFinite(queueMs) && queueMs >= 0 ? Math.min(queueMs, 60_000) : undefined,
         level: Number.isFinite(level) ? Math.max(-120, Math.min(0, level)) : undefined,
@@ -451,6 +458,7 @@ app.get('/api/admin/settings', requireAdmin, (_req, res) => {
 
 app.put('/api/admin/settings', requireAdmin, (req, res) => {
   const body = req.body as Partial<SettingsShape>;
+  delete (body as Record<string, unknown>).streamRelayV2;
   // Never allow directly writing the PIN hash via this endpoint.
   if ('adminPinHash' in body) delete (body as Record<string, unknown>).adminPinHash;
   if (
@@ -660,15 +668,9 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     }
     body[key] = v;
   }
-  if (body.streamRelayV2 !== undefined) {
-    if (typeof body.streamRelayV2 !== 'boolean') {
-      res.status(400).json({ error: 'Select a valid relay protocol.' });
-      return;
-    }
-    if (body.streamRelayV2 !== getSettings().streamRelayV2 && previewPaused()) {
-      res.status(409).json({ error: 'Wait for the stream or test to finish before changing protocol.' });
-      return;
-    }
+  if (body.streamRelayQuality !== undefined && !['720p', '1080p'].includes(body.streamRelayQuality)) {
+    res.status(400).json({ error: 'Select 720p or 1080p for the relay.' });
+    return;
   }
   if (body.streamMode !== undefined) {
     if (body.streamMode !== 'direct' && body.streamMode !== 'relay') {
@@ -908,17 +910,6 @@ app.post('/api/admin/stream/relay/video-test', requireAdmin, (req, res) => {
 app.delete('/api/admin/stream/relay/video-test', requireAdmin, (_req, res) => {
   cancelVideoTest();
   res.json({ ok: true });
-});
-
-app.post('/api/admin/stream/relay/upload-test', requireAdmin, async (req, res) => {
-  try {
-    const pending = testRelayUpload(req.body?.delayed === true);
-    if (pending) res.json(await pending);
-    else res.status(202).json({ scheduled: true });
-  } catch (error) {
-    const known = error instanceof RelayError;
-    res.status(known ? 400 : 500).json({ error: known ? error.message : 'Could not test the relay upload.' });
-  }
 });
 
 app.post('/api/admin/stream/check/:platform', requireAdmin, async (req, res) => {

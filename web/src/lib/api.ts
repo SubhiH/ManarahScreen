@@ -56,7 +56,7 @@ export const api = {
         adminConfigured: boolean;
         streamOn: boolean;
         streamMode: 'direct' | 'relay';
-        streamRelayV2: boolean;
+        streamRelayQuality: '720p' | '1080p';
         streamQuality: '720p' | '1080p';
         streamUploadMbps: number;
         streamYoutubeEnabled: boolean;
@@ -155,12 +155,7 @@ export const api = {
     j<{ ok: true }>('/api/admin/stream/relay', {
       method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ origin, key }),
     }),
-  adminTestRelayUpload: (mode: 'instant' | 'delayed') =>
-    j('/api/admin/stream/relay/upload-test', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ delayed: mode === 'delayed' }),
-    }),
-  adminVideoTest: (settings: { seconds: number; videoKbps: number; lanes: number } | null) =>
+  adminVideoTest: (settings: { seconds: number; videoKbps: number } | null) =>
     j('/api/admin/stream/relay/video-test', settings ? {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings),
     } : { method: 'DELETE' }),

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { RelayClient } from '../server/relay';
 import { frame } from '../server/relay-v2';
-import { planStreamStart } from '../server/stream';
+import { videoTestArgs } from '../server/relay-test';
+import { encoderOptions, planStreamStart, resolveFfmpeg, Streamer } from '../server/stream';
 
 async function until(done: () => boolean) {
   for (let i = 0; i < 300; i++) {
@@ -54,7 +56,7 @@ async function fixture(t: TestContext, lanes: 0 | 1 | 8, legacy = false) {
   return { client, messages, pieces, controls, send, ack };
 }
 
-test('v2 framing and 720p-only budget', () => {
+test('v2 framing and safe 720p start under a limited or unknown budget', () => {
   const data = frame({ seq: 1000, generation: 3, at: 65536, sentAt: 0, data: Buffer.from([0x47]) });
   assert.equal(data.toString('hex'), '02010003000003e80001000047');
   for (const [speed, rate] of [[0, 1400], [0.25, 700], [1.6, 1000], [2.2, 1400], [3, 2000], [5, 3000]]) {
@@ -78,18 +80,77 @@ test('compatible v1 gets numeric PC reports without session or destination data'
   for (const [k, v] of Object.entries(pc)) if (k !== 'type') assert.ok(typeof v === 'boolean' || Number.isFinite(v));
 });
 
-test('old relay falls back before live start, never during a v2 test', async t => {
-  const { client, messages } = await fixture(t, 8, true);
-  await client.connect();
-  client.diagnostics(1400, 1600, 25);
-  await client.stop();
-  await until(() => messages.some(m => m.type === 'destinations'));
-  assert.equal(client.enhanced, false);
-  assert.deepEqual(messages.map(m => m.type), ['probe', 'start', 'destinations']);
-  assert.equal(messages[1].version, 1);
-  const trial = await fixture(t, 1, true);
-  await assert.rejects(trial.client.connectTestVideo(), /requires a v2 relay/);
-  assert.deepEqual(trial.messages.map(m => m.type), ['probe']);
+test('a v1-only relay cannot start a broadcast or a test', async t => {
+  for (const trial of [false, true]) {
+    const { client, messages } = await fixture(t, 8, true);
+    await assert.rejects(trial ? client.connectTestVideo() : client.connect(), /requires a relay update/);
+    assert.equal(client.connected, false);
+    assert.deepEqual(messages.map(m => m.type), ['probe']);
+  }
+});
+
+test('1080p requires explicit selection and a measured single-upload budget with headroom', () => {
+  assert.equal(planStreamStart('720p', 10, 1, [], true).height, 720);
+  const full = planStreamStart('1080p', 6.25, 1, [], true);
+  assert.equal(full.height, 1080);
+  assert.equal(full.videoKbps, 4500);
+  assert.equal(full.totalKbps, 4998);
+  assert.equal(planStreamStart('1080p', 6.24, 1, [], true).height, 720);
+  assert.equal(planStreamStart('1080p', 6.25, 1, [{videoKbps: 4500, encodedKbps: 5100}], true).height, 720);
+  assert.equal(planStreamStart('1080p', 6.25, 2).height, 720);
+});
+
+test('relay presets keep B frames and two-second keyframes, Direct keeps its existing tuning', () => {
+  assert.deepEqual(encoderOptions(false), ['-preset', 'veryfast', '-tune', 'zerolatency']);
+  for (const fast of [false, true]) {
+    assert.deepEqual(encoderOptions(true, fast), ['-preset', fast ? 'veryfast' : 'medium', '-bf', '2']);
+  }
+  for (const kbps of [1400, 2000, 3000, 4500]) {
+    const { args } = videoTestArgs(180, kbps);
+    assert.ok(args.includes('testsrc2=size=' + (kbps === 4500 ? '1920x1080' : '1280x720') + ':rate=30'));
+    assert.equal(args.includes('zerolatency'), false);
+    assert.equal(args[args.indexOf('-preset') + 1], 'medium');
+    assert.equal(args[args.indexOf('-bf') + 1], '2');
+    assert.equal(args[args.indexOf('-g') + 1], '60');
+    assert.equal(args[args.indexOf('-bufsize') + 1], 2 * kbps + 'k');
+  }
+});
+
+test('a relay encoder replacement and normal stop both flush the delayed frames', async t => {
+  const { client, pieces, messages, ack, send } = await fixture(t, 8);
+  await client.connectTestVideo();
+  const ffmpeg = resolveFfmpeg();
+  const input = execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30',
+    '-frames:v', '30', '-c:v', 'mpeg2video', '-bf', '0', '-f', 'mpegts', 'pipe:1']);
+  const streamer = new Streamer({ log: () => {} });
+  streamer.start('720p', planStreamStart('720p', 0, 1, [], true), client);
+  t.after(() => { streamer.stop(); });
+  for (const session of ['first', 'second']) {
+    const r = await streamer.acceptChunk({ client: 'display', session, seq: 0, hasAudio: false }, input);
+    assert.ok(r.ok);
+  }
+  const drain = streamer.stop();
+  await until(() => messages.some(m => m.type === 'stop'));
+  const last = Number(messages.find(m => m.type === 'stop')!.seq);
+  const ordered = new Map<number, Buffer>();
+  let through = 0;
+  await until(() => {
+    for (const { data } of pieces) ordered.set(data.readUInt32BE(4), data);
+    const before = through;
+    while (ordered.has(through + 1)) through++;
+    if (through > before) ack(through);
+    return through === last;
+  });
+  send({ type: 'stopped', result: 'complete' });
+  await drain;
+  assert.equal(streamer.drainResult()?.result, 'drained');
+  for (const generation of [1, 2]) {
+    const frames = [...ordered.values()].filter(data => data.readUInt16BE(2) === generation)
+      .sort((a, b) => a.readUInt32BE(4) - b.readUInt32BE(4)).map(data => data.subarray(12));
+    const decoded = execFileSync(ffmpeg, ['-v', 'error', '-i', 'pipe:0', '-an', '-f', 'framecrc', 'pipe:1'],
+      { input: Buffer.concat(frames), encoding: 'utf8' });
+    assert.equal(decoded.match(/^0,/gm)?.length, 30);
+  }
 });
 
 test('selective acknowledgments survive loss of a lane and changes of encoder generation', async t => {

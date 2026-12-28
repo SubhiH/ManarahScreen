@@ -129,7 +129,7 @@ export type SettingsShape = {
   // Streaming to YouTube / a Facebook Page from the display PC (server/stream.ts).
   streamOn: boolean;                // Go Live pressed and not stopped; survives a restart
   streamMode: 'direct' | 'relay';
-  streamRelayV2: boolean;
+  streamRelayQuality: '720p' | '1080p';
   streamQuality: '720p' | '1080p';
   streamUploadMbps: number;         // operator's upload speed test, 0 = no starting limit
   streamYoutubeEnabled: boolean;
@@ -214,7 +214,7 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   smartSwitchThresholdDb: -50,
   streamOn: false,
   streamMode: 'direct',
-  streamRelayV2: false,
+  streamRelayQuality: '720p',
   streamQuality: '720p',
   streamUploadMbps: 0,
   streamYoutubeEnabled: true,
@@ -258,7 +258,9 @@ export function getSettings(): SettingsShape {
   const row = getStmt.get('all') as { value: string } | undefined;
   if (!row) return { ...DEFAULT_SETTINGS };
   try {
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(row.value) };
+    const saved = JSON.parse(row.value);
+    delete saved.streamRelayV2; // Both old relay selections now use the current protocol.
+    return { ...DEFAULT_SETTINGS, ...saved };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }

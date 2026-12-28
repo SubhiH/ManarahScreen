@@ -7,7 +7,7 @@ import { startLoopMonitor, streamEvent, streamFailure } from './stream-log';
 
 /**
  * Streams the display's camera and mic to YouTube and a Facebook Page, from
- * the display PC directly or via one secure WebSocket to the MIC relay.
+ * the display PC directly or via a single upload to the MIC relay.
  *
  * The camera (NDI) and the mic only exist inside Chrome on the display, so the
  * display page records them (MediaRecorder, WebM) and POSTs the recording to
@@ -108,9 +108,16 @@ const LEVELS: Level[] = [
 ];
 // v2 keeps one picture size so the relay can splice a new encoder
 // generation without tearing down either platform's RTMPS connection.
-const V2_LEVELS: Level[] = [3000, 2000, 1400, 1000, 700].map(videoKbps => ({
-  height: 720, videoKbps, audioKbps: 128,
-}));
+const relayLevels = (height: number, rates: number[]): Level[] =>
+  rates.map(videoKbps => ({ height, videoKbps, audioKbps: 128 }));
+const HD = relayLevels(720, [3000, 2000, 1400, 1000, 700]);
+const FULL_HD = relayLevels(1080, [4500, 3000, 2000, 1400, 1000, 700]);
+
+// Keep synthetic tests and live broadcasts on the same H.264 settings.
+export function encoderOptions(relay: boolean, fast = false) {
+  return relay ? ['-preset', fast ? 'veryfast' : 'medium', '-bf', '2']
+    : ['-preset', 'veryfast', '-tune', 'zerolatency'];
+}
 const TOP_LEVEL: Record<StreamQuality, number> = { '1080p': 0, '720p': 1 };
 /** What one copy needs from the upload, kbit/s: video + audio + a little for packaging. */
 function levelKbps(l: Level): number {
@@ -125,14 +132,15 @@ const UPLOAD_SHARE = 0.8;
  * and other traffic, dividing the remaining capacity across actual targets. */
 export function planStreamStart(quality: StreamQuality, uploadMbps: number, copies: number,
   relayMeasurements?: readonly { videoKbps: number; encodedKbps?: number }[], enhanced = false) {
-  const levels = enhanced ? V2_LEVELS : LEVELS;
   const budget = uploadMbps > 0 ? uploadMbps * 1000 * UPLOAD_SHARE : Infinity;
-  // Zero remains full quality for Direct. Start an unmeasured 720p relay
-  // at the lowest HD profile instead of assuming it can sustain 3 Mbps.
-  const initial = enhanced ? (uploadMbps ? 0 : 2) :
-    relayMeasurements && !uploadMbps && quality === '720p' ? 3 : TOP_LEVEL[quality];
   const cost = (l: Level) => Math.max(levelKbps(l), ...(relayMeasurements ?? [])
     .filter(r => r.videoKbps === l.videoKbps).map(r => r.encodedKbps ?? 0));
+  // Pick the picture size once before opening the camera. Switching sizes
+  // mid-broadcast would reconnect the platform outputs.
+  const fullHD = enhanced && quality === '1080p' && uploadMbps > 0 && cost(FULL_HD[0]) <= budget;
+  const levels = enhanced ? (fullHD ? FULL_HD : HD) : LEVELS;
+  const initial = enhanced ? (uploadMbps ? 0 : 2) :
+    relayMeasurements && !uploadMbps && quality === '720p' ? 3 : TOP_LEVEL[quality];
   let level = initial;
   while (level < levels.length - 1 && cost(levels[level]) * copies > budget) level++;
   const { height, videoKbps } = levels[level];
@@ -247,6 +255,8 @@ type Pusher = {
 
 type Run = {
   flushingTo?: RelayClient;
+  replacing?: boolean;
+  preset: string;
   session: string;
   nextSeq: number;
   silentAudio: boolean;
@@ -358,6 +368,8 @@ export class Streamer {
   }
 
   private levels = LEVELS;
+  private fastPreset = false;
+  private pressureSamples = 0;
   private initialLevel = 0;
   private goodSince?: number;
   private slowNotice = false;
@@ -437,7 +449,9 @@ export class Streamer {
     this.lastDrain = undefined;
     this.relayBehind = 0;
     this.relayBehindSince = undefined;
-    this.levels = relay?.lanes ? V2_LEVELS : LEVELS;
+    this.fastPreset = false;
+    this.pressureSamples = 0;
+    this.levels = relay?.lanes ? (plan.height === 1080 ? FULL_HD : HD) : LEVELS;
     this.topLevel = relay?.lanes ? 0 : TOP_LEVEL[quality];
     this.initialLevel = this.level = plan.level;
     this.goodSince = undefined;
@@ -457,16 +471,9 @@ export class Streamer {
     this.watchdog = setInterval(() => {
       this.checkSource();
       this.checkUpload();
-      if (Date.now() - this.sampledAt >= SAMPLE_MS) this.sample();
+      if (Date.now() - this.sampledAt >= SAMPLE_MS) this.sample(true);
     }, 2_000);
     this.log(`on at ${plan.height}p, ${plan.videoKbps} kbps ${relay ? 'to relay' : 'per destination'}`);
-  }
-
-  // V1 fallback is selected only once, before the first platform is opened.
-  useLegacyPlan(quality: StreamQuality, plan: ReturnType<typeof planStreamStart>) {
-    this.levels = LEVELS;
-    this.topLevel = TOP_LEVEL[quality];
-    this.initialLevel = this.level = plan.level;
   }
 
   stop() {
@@ -543,6 +550,7 @@ export class Streamer {
     piece: {
       client: string; session: string; seq: number; hasAudio: boolean;
       level?: number; sourceFps?: number; queueMs?: number;
+      camera?: { width: number; height: number };
     },
     data: Buffer,
   ): Promise<{ ok: boolean; busy?: boolean; newRecording?: boolean; reason?: string }> {
@@ -556,6 +564,24 @@ export class Streamer {
       return { ok: false, newRecording: true, reason: this.newRecordingWanted };
     }
     if (seq === 0) {
+      // A lookahead encoder holds frames after the last input write. Drain
+      // them under their original generation before starting the next one.
+      const prior = this.run;
+      if (prior && this.relay?.enhanced) {
+        if (prior.replacing) return { ok: false, busy: true };
+        prior.replacing = true;
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(() => prior.encoder.kill('SIGKILL'), 3000);
+          prior.encoder.once('close', code => {
+            clearTimeout(timer);
+            if (code !== 0) streamEvent('encoder.flush_failed', { code });
+            resolve();
+          });
+          prior.encoder.stdin.end();
+        });
+        if (!this.on || this.run !== prior) return { ok: false, reason: 'stream ended during encoder change' };
+      }
+      if (piece.camera) streamEvent('source.camera', piece.camera);
       this.startEncoder(session, !piece.hasAudio);
     } else if (!this.run || this.run.session !== session || seq !== this.run.nextSeq) {
       streamEvent('source.sequence_error', { expected: this.run?.nextSeq, received: seq });
@@ -646,7 +672,7 @@ export class Streamer {
   /* ---------- internals ---------- */
 
   /** Summarize existing counters only. Never keep video or write files on the chunk path. */
-  private sample() {
+  private sample(watchCpu = false) {
     const now = Date.now();
     const ms = now - this.sampledAt;
     if (ms <= 0) return;
@@ -675,7 +701,21 @@ export class Streamer {
       };
     });
     const hostCpuPct = total > 0 ? Math.round(100 * (1 - (cpu.idle - this.cpu.idle) / total)) : undefined;
+    // Ignore startup and brief CPU spikes. Switch once for this broadcast,
+    // leaving lookahead and B-frames enabled even on the lighter preset.
+    if (watchCpu && run && !run.replacing && this.relay?.enhanced && !this.fastPreset &&
+        !this.newRecordingWanted && ms >= SAMPLE_MS && now - run.startedAt >= SAMPLE_MS) {
+      const loaded = (hostCpuPct ?? 0) >= 85;
+      this.pressureSamples = loaded ? this.pressureSamples + 1 : 0;
+      if (this.pressureSamples >= 2) {
+        this.fastPreset = true;
+        this.newRecordingWanted = 'switching to a lighter encoder preset';
+        streamEvent('encoder.cpu_fallback', { hostCpuPct, preset: 'veryfast' });
+        this.log(this.newRecordingWanted);
+      }
+    }
     streamEvent('sample', {
+      preset: run?.preset,
       ms,
       ...this.loopMonitor?.sample(),
       relay: status.relay,
@@ -785,11 +825,11 @@ export class Streamer {
     this.changedAt = now;
     this.floorWarned = false;
     this.newRecordingWanted = lower ? 'reducing relay bitrate' : 'restoring relay bitrate';
-    const targetKbps = this.levels[this.level].videoKbps;
+    const { height, videoKbps: targetKbps } = this.levels[this.level];
     streamEvent(lower ? 'quality.reduced' : 'quality.restored', {
-      protocol: 2, height: 720, targetKbps, behindSeconds: this.relayBehind, tooSlow: stats.tooSlow,
+      protocol: 2, height, targetKbps, behindSeconds: this.relayBehind, tooSlow: stats.tooSlow,
     });
-    this.log(this.newRecordingWanted + ' to 720p at ' + targetKbps + ' kbps');
+    this.log(this.newRecordingWanted + ' to ' + height + 'p at ' + targetKbps + ' kbps');
   }
 
   /** Check for blocked pushers and sustained backpressure every two seconds. */
@@ -952,6 +992,7 @@ export class Streamer {
     }
     const q = this.levels[this.level];
     const kbps = q.videoKbps;
+    const options = encoderOptions(!!this.relay?.enhanced, this.fastPreset);
     const args = [
       '-hide_banner',
       '-loglevel', 'error',
@@ -965,8 +1006,7 @@ export class Streamer {
         : ['-map', '0:v:0', '-map', '0:a:0?']),
       '-vf', `fps=${FPS},scale=-2:${q.height}:flags=bicubic,format=yuv420p`,
       '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-tune', 'zerolatency',
+      ...options,
       '-profile:v', 'high',
       '-b:v', `${kbps}k`,
       '-maxrate', `${kbps}k`,
@@ -985,13 +1025,14 @@ export class Streamer {
     ];
     const encoder = spawn(this.ffmpeg, args, { windowsHide: true });
     const run: Run = {
-      session, nextSeq: 0, silentAudio, startedAt: Date.now(), encoder, outBytes: 0, samples: [],
+      session, nextSeq: 0, silentAudio, preset: options[1], startedAt: Date.now(), encoder, outBytes: 0, samples: [],
       inputBytes: 0, sampledOutBytes: 0, maxGapMs: 0, maxDrainMs: 0,
     };
     this.run = run;
+    this.pressureSamples = 0;
     this.sampledAt = run.startedAt;
     this.cpu = cpuTotals();
-    streamEvent('encoder.start', { height: q.height, targetKbps: kbps, silentAudio });
+    streamEvent('encoder.start', { height: q.height, targetKbps: kbps, silentAudio, preset: run.preset, bFrames: this.relay?.enhanced ? 2 : 0 });
     this.log(
       `encoder started (${q.height}p at ${kbps} kbps${silentAudio ? ', no mic: silent audio' : ''}, recording ${session.slice(0, 8)})`,
     );
@@ -1030,13 +1071,13 @@ export class Streamer {
         return;
       }
       // Stopped on purpose (Stop, or a new recording): it complains that its input ended mid-way. Not a problem.
-      if (this.run !== run) return;
+      if (this.run !== run || run.replacing) return;
       if (!run.encoderError) streamEvent('encoder.error', { reason: streamFailure(line) });
       run.encoderError = this.mask(line).slice(0, 300);
       this.log(`encoder: ${run.encoderError}`);
     });
     encoder.on('close', (code) => {
-      if (this.run === run) {
+      if (this.run === run && !run.replacing) {
         this.sample();
         streamEvent('encoder.exit', { code, reason: streamFailure(run.encoderError) });
         // It stopped by itself (we clear this.run before stopping it on purpose).

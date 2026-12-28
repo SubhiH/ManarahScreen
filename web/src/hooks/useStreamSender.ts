@@ -188,6 +188,7 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
           // The mic's level since the last piece, so Admin can show that sound is coming in.
           const level = soundMeter?.take();
           const fps = compositor?.fps();
+          const camera = seq === 0 ? tracks.find(t => t.kind === 'video')?.getSettings() : undefined;
           if (level !== undefined) debug.soundDb = Math.round(level);
           let res: Response;
           try {
@@ -201,6 +202,9 @@ export function useStreamSender(enabled: boolean, cameraLabel: string) {
                 'X-Stream-Seq': String(seq),
                 'X-Stream-Queue-Ms': String(Math.round(performance.now() - piece.queuedAt)),
                 'X-Stream-Audio': hasAudio ? '1' : '0',
+                ...(camera?.width && camera.height ? {
+                  'X-Stream-Width': String(camera.width), 'X-Stream-Height': String(camera.height),
+                } : {}),
                 ...(fps !== undefined ? { 'X-Stream-FPS': String(fps) } : {}),
                 ...(level !== undefined ? { 'X-Stream-Level': level.toFixed(1) } : {}),
               },

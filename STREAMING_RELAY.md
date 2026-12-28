@@ -1,16 +1,18 @@
 # MIC streaming relay · website developer handoff
 
-ManarahScreen supports the original v1 handoff below and the optional v2 sender. The website team's `streaming-relay/PROTOCOL.md` and `tools/sender.mjs` define the current wire protocol. See [the PC test steps](README.md#verify-720p-without-publishing) for rollout.
+The PC offers Direct and Relay. Relay requires protocol v2. The website team's `streaming-relay/PROTOCOL.md` and `tools/sender.mjs` define the wire protocol. See [the PC test steps](README.md#verify-relay-video-without-publishing) for rollout.
 
 ## Protocol v2 on the PC
 
-- Probe with v1 before opening a v2 session. A successful response without v2 support selects v1 for broadcasts. Explicit v2 tests fail on an older service. Direct mode always requires operator selection.
-- Use the same authenticated endpoint for control and up to eight video connections. Send destinations only on control. Video tests always send an empty list. The public test ID and the private broadcast session ID are separate.
-- Split one 720p encode into numbered pieces of at most 16 KiB. Only contiguous acknowledgments release stored media. Selective acknowledgments release connection capacity. Resume the same session after a connection loss, and log any skip when the PC queue exceeds 30 seconds or 12 MiB.
-- Fill the 20-second reserve before forwarding. Change the bitrate at 720p by incrementing the recording number without a v1 reset. Allow 45 seconds for the final stop confirmation before closing platform broadcasts.
-- Send `pc` diagnostics every five seconds during uploads on v2 and on v1 services that advertise supported versions. The admin preview pauses during tests and broadcasts.
+- Probe using the v1 handshake to confirm v2 support before opening a session. If v2 is missing, report the problem and stop. Switching to Direct requires operator selection.
+- Use the same authenticated endpoint for control and eight video connections. Send destinations only on control. Video tests always send an empty list. The public test ID and private broadcast session ID are separate.
+- Split one encode into numbered pieces of at most 16 KiB. Only contiguous acknowledgments release stored media. Selective acknowledgments release connection capacity. Resume the same session after a connection loss and log skips when the PC queue exceeds 30 seconds or 12 MiB.
+- Fill the 20-second reserve before forwarding. Maintain the initial picture size (720p by default, optionally 1080p). Flush the encoder before incrementing the recording number for a bitrate or preset change. Allow 45 seconds for the final stop confirmation before closing platform broadcasts.
+- Send `pc` diagnostics every five seconds during uploads. Pause the Admin preview during tests and broadcasts.
 
 ## Original v1 handoff
+
+The following is historical background. For current deployment and testing use the v2 instructions above.
 
 ## Goal and boundaries
 

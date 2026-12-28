@@ -29,7 +29,6 @@ import type {
   LiveSlot,
   OverlayPlace,
   PostPrayerDhikr,
-  RelayUploadResult,
   StreamDestinationStatus,
   StreamOverlay,
   StreamSlot,
@@ -762,7 +761,8 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
     refetchInterval: 2_000,
   });
   const st = statusQ.data;
-  const enhanced = s.streamMode === 'relay' && s.streamRelayV2;
+  const relay = s.streamMode === 'relay';
+  const quality = relay ? s.streamRelayQuality : s.streamQuality;
 
   return (
     <>
@@ -781,23 +781,23 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
 
       <CollapsibleCard
         title="Quality"
-        summary={enhanced ? '720p · Relay v2' : s.streamUploadMbps ? `${s.streamQuality} · ${s.streamUploadMbps} Mbps upload` : s.streamQuality}
+        summary={st?.nextStart?.copies ? `${st.nextStart.height}p · ${st.nextStart.videoKbps} kbps` : quality}
       >
         <Field
           label="Maximum resolution"
-          hint={enhanced ? 'Relay v2 keeps 720p and adapts the bitrate. Direct and v1 retain your saved resolution.' :
-            'At full quality each upload needs about 3.5 Mbps for 720p or 5 Mbps for 1080p. If video falls behind, quality can drop during the stream.'}
+          hint={relay ? '720p is recommended. For 1080p, test the relay first and save a sustained upload of at least 6.25 Mbps.' :
+            'Direct needs about 3.5 Mbps per platform for 720p or 5 Mbps for 1080p at full quality.'}
         >
           <div className="flex gap-2">
             {(['720p', '1080p'] as const).map((q) => (
               <button
                 key={q}
                 type="button"
-                disabled={enhanced}
-                onClick={() => save({ streamQuality: q })}
+                aria-pressed={quality === q}
+                onClick={() => save(relay ? { streamRelayQuality: q } : { streamQuality: q })}
                 className={cn(
                   'rounded-md border px-4 py-2 text-sm font-semibold',
-                  (enhanced ? '720p' : s.streamQuality) === q
+                  quality === q
                     ? 'border-theme-accent bg-theme-accent/10 text-theme-accent'
                     : 'border-theme-border/10 text-theme-text-dim hover:bg-theme-border/5',
                 )}
@@ -807,7 +807,13 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
             ))}
           </div>
         </Field>
-        <UploadSpeed key={s.streamUploadMbps} saved={s.streamUploadMbps} />
+        {relay && quality === '1080p' && st?.nextStart?.height === 720 && (
+          <span className="text-sm text-amber-400">The next stream will use 720p until the saved upload speed supports 1080p.</span>
+        )}
+        <details open={relay && quality === '1080p' && st?.nextStart?.height === 720}>
+          <summary className="mb-2 cursor-pointer text-sm">Upload speed · {s.streamUploadMbps ? `${s.streamUploadMbps} Mbps` : 'Unspecified'}</summary>
+          <UploadSpeed key={s.streamUploadMbps} saved={s.streamUploadMbps} />
+        </details>
         <StartEstimate plan={st?.nextStart} />
         {s.streamMode === 'relay' && st?.uploadTests?.recent?.[0]?.phase === 'fail' && (
           <span className="text-sm text-amber-400">The last video upload test failed. Retest at the planned bitrate before going live.</span>
@@ -822,8 +828,7 @@ const videoTestSelectCls = cn(inputCls,
 
 function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['uploadTests']>; locked: boolean }) {
   const qc = useQueryClient();
-  const [lanes, setLanes] = useState(0);
-  const [videoKbps, setRate] = useState(1400);
+  const [videoKbps, setRate] = useState(2000);
   const [seconds, setDuration] = useState(180);
   const run = useMutation({
     mutationFn: api.adminVideoTest,
@@ -832,22 +837,16 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
   const current = tests.video;
   return (
     <section className="flex flex-col gap-2 border-t border-theme-border pt-3 text-sm">
-      <strong>720p video upload test</strong>
+      <strong>Relay video test</strong>
       <p className="text-theme-text-dim">
-        Sends numbered test video with a clock and a test tone to the relay only. No camera or publishing.
-        Test v2 with one connection first, then eight at the same bitrate. This choice only affects the test.
-        Disconnect remote desktop during the five-second countdown. A real stream cancels the test.
+        Uses a test pattern without going live or changing broadcast settings. Disconnect remote desktop during the countdown.
       </p>
       <div className="flex flex-wrap items-center gap-2">
-        <select className={videoTestSelectCls} aria-label="Test upload connections" value={lanes}
-          disabled={locked} onChange={e => setLanes(Number(e.target.value))}>
-          <option value={0}>v1 · 1 connection</option>
-          <option value={1}>v2 · 1 connection</option>
-          <option value={8}>v2 · 8 connections</option>
-        </select>
-        <select className={videoTestSelectCls} aria-label="Test video bitrate" value={videoKbps}
+        <select className={videoTestSelectCls} aria-label="Test video quality" value={videoKbps}
           disabled={locked} onChange={e => setRate(Number(e.target.value))}>
-          {[1400, 2000, 3000].map(rate => <option key={rate} value={rate}>{rate} kbps video</option>)}
+          {[1400, 2000, 3000, 4500].map(rate => (
+            <option key={rate} value={rate}>{rate === 4500 ? '1080p' : '720p'} · {rate} kbps</option>
+          ))}
         </select>
         <select className={videoTestSelectCls} aria-label="Test duration" value={seconds}
           disabled={locked} onChange={e => setDuration(Number(e.target.value))}>
@@ -857,7 +856,7 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
         {current ? <button type="button" className={btnSecondary} disabled={run.isPending}
           onClick={() => run.mutate(null)}>Cancel video test</button> :
           <button type="button" className={btnSecondary} disabled={locked || run.isPending}
-            onClick={() => run.mutate({ seconds, videoKbps, lanes })}>Start video test in 5 seconds</button>}
+            onClick={() => run.mutate({ seconds, videoKbps })}>Start video test in 5 seconds</button>}
       </div>
       {run.error && <span role="alert" className="text-red-400">{run.error.message}</span>}
       {current?.phase === 'waiting' && <strong role="status">Disconnect remote desktop now.</strong>}
@@ -866,7 +865,7 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
           <summary className="cursor-pointer">
             <strong className={r.phase === 'pass' ? 'text-emerald-400' : r.phase === 'fail' ? 'text-red-400' : 'text-amber-400'}>
               {r.phase.toUpperCase()}
-            </strong> · {r.lanes ? `v2 × ${r.lanes}` : 'v1'} · {r.videoKbps} kbps · {r.seconds / 60} min · {new Date(r.at).toLocaleString()}
+            </strong> · {r.height ?? 720}p · {r.videoKbps} kbps · {r.seconds / 60} min · {new Date(r.at).toLocaleString()}
           </summary>
           {r.note && <p>{r.note}</p>}
           {r.parsedFrames !== undefined && (
@@ -886,29 +885,10 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
   );
 }
 
-function UploadTestResult({ label, result }: { label: string; result: RelayUploadResult }) {
-  const passed = 'kbps' in result && result.complete && result.kbps >= 3400;
-  return (
-    <div className="flex flex-wrap items-baseline gap-x-2">
-      <strong>{label}</strong>
-      <span className="text-xs text-theme-text-dim">{new Date(result.at).toLocaleString()}</span>
-      {'error' in result ? <span className="text-red-400">{result.error}</span> : (
-        <span className={passed ? 'text-emerald-400' : 'text-amber-400'}>
-          Relay received {(result.kbps / 1000).toFixed(2)} Mbps over {(result.ms / 1000).toFixed(1)}s.{' '}
-          {!result.complete ? 'Test interrupted. Check the connection before going live.'
-            : result.kbps < 393 ? 'Below the estimated minimum for 360p. Check for competing uploads and retest before going live.'
-            : result.kbps < 3400 ? 'Below the full 720p target of about 3.4 Mbps.'
-            : 'Reached the full 720p target in this test.'}
-        </span>
-      )}
-    </div>
-  );
-}
-
 function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const qc = useQueryClient();
   const update = useMutation({
-    mutationFn: (patch: { streamMode: SettingsState['streamMode'] } | { streamRelayV2: boolean }) => api.adminPutSettings(patch),
+    mutationFn: (patch: { streamMode: SettingsState['streamMode'] }) => api.adminPutSettings(patch),
     onSuccess: () => Promise.all([
       qc.invalidateQueries({ queryKey: ['admin-settings'] }),
       qc.invalidateQueries({ queryKey: ['admin-stream'] }),
@@ -921,20 +901,8 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   const origin = useRef<HTMLInputElement>(null);
   const key = useRef<HTMLInputElement>(null);
   const probe = useConnectionTest('relay');
-  const test = useMutation({
-    mutationFn: api.adminTestRelayUpload,
-    onSettled: () => qc.invalidateQueries({ queryKey: ['admin-stream'] }),
-  });
   const tests = st?.uploadTests;
-  const active = tests?.active;
-  const locked = !st || st.on || st.draining || update.isPending || saving || probe.isPending || test.isPending || !!active;
-
-  function testUpload(mode: 'instant' | 'delayed') {
-    setProblem('');
-    setNotice('');
-    probe.reset();
-    test.mutate(mode);
-  }
+  const locked = !st || st.on || st.draining || update.isPending || saving || probe.isPending || !!tests?.video;
 
   function paste(e: React.ClipboardEvent<HTMLInputElement>) {
     const text = e.clipboardData.getData('text');
@@ -953,7 +921,6 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
     setProblem('');
     setNotice('');
     probe.reset();
-    test.reset();
     setSaving(true);
     try {
       if (remove) await api.adminRemoveRelay();
@@ -971,7 +938,7 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
     }
   }
   return (
-    <CollapsibleCard title="Upload route" summary={s.streamMode === 'relay' ? (s.streamRelayV2 ? 'Relay v2 · 8 connections' : 'Relay v1 · one connection') : 'Direct · one upload per platform'}>
+    <CollapsibleCard title="Upload route" summary={s.streamMode === 'relay' ? 'Relay' : 'Direct'}>
       <Field label="Send video from this PC" hint="Applies to manual, website and scheduled streams. Stop streaming before changing routes.">
         <div className="flex gap-2">
           {(['direct', 'relay'] as const).map(mode => (
@@ -989,22 +956,10 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
         </div>
       </Field>
       <p className="text-sm text-theme-text-dim">
-        Direct sends one copy to each platform. Relay sends one copy to MIC for both platforms. If the relay fails, Direct stays off.
+        {s.streamMode === 'relay'
+          ? 'One upload to MIC for both platforms. Allow 20 seconds for buffering before playback starts.'
+          : 'This PC uploads separately to each platform.'}
       </p>
-      {s.streamMode === 'relay' && st?.relayConfigured && (
-        <Field label="Relay protocol for broadcasts"
-          hint="v2 splits one 720p upload across eight connections and fills a 20-second reserve before forwarding. Older relays use v1 automatically.">
-          <div className="flex flex-wrap gap-2">
-            {[false, true].map(v2 => (
-              <button key={String(v2)} type="button" aria-pressed={!!s.streamRelayV2 === v2}
-                className={!!s.streamRelayV2 === v2 ? btnPrimary : btnSecondary}
-                disabled={locked || editing} onClick={() => update.mutate({ streamRelayV2: v2 })}>
-                {v2 ? 'v2 · 8 connections' : 'v1 · 1 connection'}
-              </button>
-            ))}
-          </div>
-        </Field>
-      )}
       {st && (editing || !st.relayConfigured ? (
         <form className="flex flex-col gap-3" autoComplete="off" onSubmit={e => { e.preventDefault(); void changeRelay(); }}>
           <p className="text-sm text-theme-text-dim">
@@ -1037,30 +992,18 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
               onClick={() => { setNotice(''); setProblem(''); probe.mutate(); }}>
               {probe.isPending ? 'Checking…' : 'Check relay'}
             </button>
-            <button type="button" className={btnSecondary} disabled={locked} onClick={() => testUpload('instant')}>
-              {active === 'instant' || (test.isPending && test.variables === 'instant') ? 'Testing upload…' : 'Test relay upload'}
-            </button>
-            <button type="button" className={btnSecondary} disabled={locked} onClick={() => testUpload('delayed')}>
-              {active === 'delayed' ? 'Testing upload…' : 'Start test in 5 seconds'}
-            </button>
             <button type="button" className={btnSecondary} disabled={locked}
               onClick={() => { setEditing(true); setNotice(''); setProblem(''); probe.reset(); }}>Change settings</button>
             {st.relaySource === 'admin' && s.streamMode === 'direct' && (
               <button type="button" className={btnSecondary} disabled={locked} onClick={() => void changeRelay(true)}>Remove settings</button>
             )}
           </div>
-          <span className="text-xs text-theme-text-dim">
-            These 12-second tests use one v1 connection at up to 4.5 Mbps. Use the 720p test below to compare v2 connections.
-            For the delayed test, disconnect remote desktop immediately and return in about 30 seconds. This PC saves both results here.
-          </span>
-          {test.error && <span role="alert" className="text-red-400">{test.error.message}</span>}
-          <div className="flex flex-col gap-1" role="status">
-            {active === 'waiting' && <strong className="text-theme-accent">Test scheduled. Disconnect remote desktop now.</strong>}
-            {active === 'delayed' && <strong>Delayed upload test running…</strong>}
-            {tests?.instant && active !== 'instant' && <UploadTestResult label="Instant" result={tests.instant} />}
-            {tests?.delayed && !['waiting', 'delayed'].includes(active ?? '') && <UploadTestResult label="Delayed" result={tests.delayed} />}
-          </div>
-          {tests && <RelayVideoCheck tests={tests} locked={locked} />}
+          {tests && (
+            <details open={!!tests.video}>
+              <summary className="cursor-pointer">Test relay upload{tests.video ? ' · ' + tests.video.phase : tests.recent[0] ? ' · last result ' + tests.recent[0].phase : ''}</summary>
+              <RelayVideoCheck tests={tests} locked={locked} />
+            </details>
+          )}
           {probe.data && <span className="text-emerald-400">{probe.data.message}</span>}
           {probe.error && <span role="alert" className="text-red-400">{probe.error.message}</span>}
         </div>
@@ -1086,7 +1029,7 @@ function UploadSpeed({ saved }: { saved: number }) {
     <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); update.mutate(); }}>
       <Field
         label="Measured upload speed (Mbps)"
-        hint="Use sustained upload speed to the selected service. The next stream budgets 80% across uploads. With no measurement, Relay at 720p starts at 1400 kbps. Other modes start at full quality."
+        hint="Use sustained upload speed to the selected service. The next stream budgets 80% across uploads. With no measurement, Relay starts at 720p and 1400 kbps. Direct starts at full quality."
       >
         <input
           className={cn(inputCls, 'max-w-48')}
@@ -1318,7 +1261,7 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
           />
         )}
       </div>
-      <StatusRow label="Upload route" tone="off" text={s.streamMode === 'relay' ? (s.streamRelayV2 ? 'Relay v2 · 8 connections' : 'Relay v1 · one connection') : 'Direct · one upload per platform'} />
+      <StatusRow label="Upload route" tone="off" text={s.streamMode === 'relay' ? 'Relay' : 'Direct'} />
       <StartEstimate plan={st.nextStart} />
       {(yt.connected || fb.connected) && (
         <div className="flex flex-wrap items-center gap-2">
@@ -1445,10 +1388,9 @@ function RelayCheck({ st }: { st: StreamStatus }) {
     : r.mediaSeconds ? 'Waiting for platform output' : 'Connected · waiting for video');
   return (
     <StatusRow label="Relay" tone={r.problem || unstable || stalled ? 'bad' : live && r.connected ? 'ok' : 'wait'} text={text + rate + drops}>
-      <span>Relay v{r.protocol} · {r.targetSeconds}s target · oldest unconfirmed upload {(r.queueAgeMs / 1000).toFixed(1)}s.
+      <span>Relay · {r.targetSeconds}s target · oldest unconfirmed upload {(r.queueAgeMs / 1000).toFixed(1)}s.
         {' '}{r.reserveMs === undefined ? 'Reserve unavailable' : `Measured reserve ${(r.reserveMs / 1000).toFixed(1)}s`}.
         Viewer delay unmeasured.</span>
-      {r.protocol === 1 && r.requestedV2 && r.connected && <span>Using v1 because the relay did not advertise v2.</span>}
       {r.protocol === 2 && <span>{r.lanes} of 8 video connections · {r.resent} pieces resent · {r.recoveredChunks ?? '—'} recovered
         {' '}· {r.abandonedChunks ?? '—'} missing · {r.underruns ?? '—'} pauses</span>}
       {r.tooSlow && <span className="text-amber-400">The relay recently received video too slowly to maintain its reserve.</span>}
@@ -1474,7 +1416,7 @@ function UploadCheck({ st }: { st: StreamStatus }) {
       <StatusRow
         tone="wait"
         label="Upload"
-        text={st.relay?.protocol === 2 ? 'Adjusting bitrate at 720p…' : 'Switching to a lower quality. Viewers may see a brief pause.'}
+        text={st.relay?.protocol === 2 ? `Adjusting encoder at ${q.height}p…` : 'Switching to a lower quality. Viewers may see a brief pause.'}
       />
     );
   }
@@ -2117,7 +2059,7 @@ function StreamStudio({ s, st }: { s: SettingsState; st?: StreamStatus }) {
     document.addEventListener('visibilitychange', changed);
     return () => document.removeEventListener('visibilitychange', changed);
   }, []);
-  const paused = on || st?.draining || !!st?.uploadTests?.active;
+  const paused = on || st?.draining || !!st?.uploadTests?.video;
   const previewQ = useQuery({
     queryKey: ['admin-stream-preview'],
     queryFn: () => api.adminStreamPreview(),

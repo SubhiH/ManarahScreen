@@ -146,16 +146,12 @@ export type StreamDestinationStatus = {
 };
 
 export type VideoReport = {
-  lanes?: number; parsedFrames?: number; skippedFrames?: number; recoveredChunks?: number;
+  height?: number; lanes?: number; parsedFrames?: number; skippedFrames?: number; recoveredChunks?: number;
   underruns?: number; peakLanes?: number; drain?: string;
   testId: string; seconds: number; videoKbps: number; at: number; phase: string; frames: number;
   elapsedMs: number; peakAgeMs: number; encodedBytes: number; receivedBytes: number;
   encodedKbps?: number; receiveKbps?: number; note?: string;
 };
-
-export type RelayUploadResult = { at: number } & (
-  { kbps: number; ms: number; complete: boolean } | { error: string }
-);
 
 /** Keep in sync with StreamOverview in server/stream-control.ts. */
 export type StreamStatus = {
@@ -168,11 +164,8 @@ export type StreamStatus = {
   relayOrigin?: string;
   relaySource?: 'admin' | 'environment';
   uploadTests?: {
-    active?: 'waiting' | 'instant' | 'delayed' | 'video';
     video?: VideoReport;
     recent: VideoReport[];
-    instant?: RelayUploadResult;
-    delayed?: RelayUploadResult;
   };
   relay?: {
     lanes?: number; laneLosses?: number; recoveredChunks?: number; abandonedChunks?: number;

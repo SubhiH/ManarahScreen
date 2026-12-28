@@ -22,6 +22,7 @@ export function relayConfig(settings?: { origin: string; key: string }): Config 
 }
 
 export class RelayError extends Error {}
+const UPDATE_RELAY = 'This server requires a relay update. Update the relay or select Direct.';
 
 const TIMEOUT = 10_000;
 const WRITE_WINDOW = 128 * 1024;
@@ -73,8 +74,8 @@ export async function testRelayConnection(config: Config) {
   const probe = new RelayClient(config);
   try {
     await probe.connect(true);
-    if (probe.supportsV2) return 'Relay supports v1 and v2 (20-second reserve and reconnect recovery). No video sent.';
-    return 'Relay v1 connected. 8-second target, no reconnect replay. No video sent.';
+    if (!probe.supportsV2) throw new RelayError(UPDATE_RELAY);
+    return 'Relay ready. No video sent.';
   } finally {
     void probe.stop();
   }
@@ -217,7 +218,8 @@ export class RelayClient {
   }
 
   async connect(probe = false): Promise<void> {
-    if (!probe && this.lanes && !this.negotiated) {
+    if (!probe && this.lanes) {
+      if (this.negotiated) throw new RelayError('This relay session has already started.');
       this.probe = new RelayClient(this.config);
       try { await this.probe.connect(true); }
       finally { this.probe.stop(); }
@@ -234,8 +236,7 @@ export class RelayClient {
         catch { throw new RelayError(this.transport.problem ?? 'Relay start cancelled.'); }
         return;
       }
-      if (this.videoTest) throw new RelayError('This test requires a v2 relay. Check relay or choose v1.');
-      streamEvent('relay.v1_fallback');
+      throw new RelayError(UPDATE_RELAY);
     }
     return new Promise((resolve, reject) => {
       const socket = new WebSocket(this.config.endpoint, {
