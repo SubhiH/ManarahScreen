@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RelayClient, RelayError } from './relay';
+import { QUEUE_MS } from './relay-v2';
 import { cpuTotals, encoderOptions, monitorUpload, resolveFfmpeg } from './stream';
 import { startLoopMonitor, streamEvent } from './stream-log';
 
@@ -35,7 +36,9 @@ export type VideoReport = {
   underruns?: number; peakLanes?: number; drain?: string;
   testId: string; seconds: number; videoKbps: number; phase: Phase; frames: number;
   elapsedMs: number; encodedBytes: number; receivedBytes: number; peakAgeMs: number;
-  encodedKbps?: number; receiveKbps?: number; note?: string; at: number;
+  encodedKbps?: number; note?: string; at: number;
+  wireKbps5?: number; wireKbps30?: number; wireBytes?: number; confirmedAvgKbps?: number;
+  peakBytes?: number; dropped?: number; abandonedChunks?: number; catchUpMs?: number;
 };
 
 // A pass covers only this upload at the tested rate. A capped source cannot
@@ -66,7 +69,7 @@ export class VideoTest {
     const loop = startLoopMonitor();
     let timer: NodeJS.Timeout | undefined;
     let timeout: NodeJS.Timeout | undefined;
-    let telemetry: NodeJS.Timeout | undefined;
+    let stopTelemetry: (() => void) | undefined;
     let speed: number | undefined;
     try {
       r.phase = 'connecting';
@@ -79,6 +82,10 @@ export class VideoTest {
         r.recoveredChunks = stats.recoveredChunks;
         r.underruns = stats.underruns;
         r.peakLanes = stats.peakLanes;
+        r.peakBytes = stats.peakBytes;
+        r.peakAgeMs = Math.max(r.peakAgeMs, stats.peakAgeMs ?? 0, stats.queueAgeMs);
+        r.dropped = stats.dropped;
+        r.abandonedChunks = stats.abandonedChunks;
         return stats;
       };
       const { cwd, args } = videoTestArgs(r.seconds, r.videoKbps, !!r.lanes);
@@ -88,7 +95,10 @@ export class VideoTest {
       const start = performance.now();
       let last = start, bytes = 0, cpu = cpuTotals();
       streamEvent('relay.video_test_start', { height: r.height, lanes: r.lanes, testId: r.testId, seconds: r.seconds, videoKbps: r.videoKbps });
-      telemetry = monitorUpload(this.client, () => ({ level: r.videoKbps, speed }));
+      let fps: number | undefined;
+      stopTelemetry = monitorUpload(this.client, () => ({
+        level: r.videoKbps, speed, height: r.height, encoderFps: fps, fastPreset: false,
+      }));
       child.stdout.on('data', (buf: Buffer) => {
         if (r.note) return;
         r.encodedBytes += buf.length;
@@ -96,17 +106,25 @@ export class VideoTest {
       });
       createInterface({ input: child.stderr }).on('line', line => {
         if (line.startsWith('speed=')) speed = parseFloat(line.slice(6));
+        if (line.startsWith('fps=')) fps = parseFloat(line.slice(4));
         if (!r.note && /^frame=\s*\d+$/.test(line)) r.frames = Number(line.slice(6));
       });
+      // In-order payload and relay traffic count different things.
+      // Freeze the upload measurements before the relay plays its reserve.
+      const rates = (stats: ReturnType<RelayClient['stats']>, elapsed: number) => {
+        r.receivedBytes = stats.receivedBytes;
+        r.confirmedAvgKbps = Math.round(8 * r.receivedBytes / Math.max(1, elapsed));
+        r.wireKbps5 = stats.wireKbps5;
+        r.wireKbps30 = stats.wireKbps30;
+        r.wireBytes = stats.wireBytes;
+      };
       const sample = () => {
         if (r.note) return;
         const now = performance.now();
         const stats = capture();
-        r.elapsedMs = Math.round(now - start);
-        if (stats.connected) r.receivedBytes = stats.receivedBytes;
+        if (r.phase === 'running') r.elapsedMs = Math.round(now - start);
+        rates(stats, now - start);
         r.encodedKbps = Math.round(8 * r.encodedBytes / Math.max(1, r.elapsedMs));
-        r.peakAgeMs = Math.max(r.peakAgeMs, stats.queueAgeMs);
-        r.receiveKbps = stats.receiveKbps;
         const current = cpuTotals();
         const hostCpuPct = Math.round(100 * (1 - (current.idle - cpu.idle) / Math.max(1, current.total - cpu.total)));
         streamEvent('relay.video_test_sample', { testId: r.testId, elapsedMs: r.elapsedMs, frames: r.frames,
@@ -116,7 +134,11 @@ export class VideoTest {
         last = now;
         bytes = r.encodedBytes;
         if (stats.problem || stats.dropped || stats.abandonedChunks || stats.resets) {
-          this.end('fail', stats.problem ?? 'The relay lost video during the test.');
+          const limit = stats.lastGap && 'reason' in stats.lastGap ? stats.lastGap.reason : undefined;
+          const cause = limit === 'time' ? '60-second' : limit === 'bytes' ? '48 MiB' : 'piece count';
+          this.end('fail', stats.problem ?? (stats.dropped
+            ? `The PC reached its ${cause} queue limit and discarded video. Upload fell behind.`
+            : stats.resets ? 'The relay session restarted.' : 'The relay reported missing video.'));
           this.cancelEncoder?.();
         } else if (stats.skippedFrames) {
           this.end('fail', 'Relay reported skipped frames.');
@@ -142,11 +164,12 @@ export class VideoTest {
       const duration = performance.now() - start;
       const finishAge = this.client.stats().queueAgeMs;
       while (!r.note && !this.client.drainResult && this.client.pendingBytes &&
-          performance.now() - start - duration < (r.lanes ? 20_000 : 5000)) await delay(100);
+          performance.now() - start - duration < (r.lanes ? QUEUE_MS : 5000)) await delay(100);
       clearInterval(timer);
       if (r.note) return;
-      r.receivedBytes = this.client.stats().receivedBytes;
-      r.receiveKbps = Math.round(r.receivedBytes * 8 / (performance.now() - start));
+      const uploadMs = performance.now() - start;
+      r.catchUpMs = Math.round(uploadMs - duration);
+      rates(capture(), uploadMs);
       if (!this.client.connected || r.receivedBytes !== r.encodedBytes || (!r.lanes && finishAge >= 5000)) {
         return this.end('fail', 'Upload fell behind or the relay did not confirm all bytes.');
       }
@@ -155,23 +178,27 @@ export class VideoTest {
       }
       await this.client.stop();
       const final = capture();
+      r.wireBytes = final.wireBytes ?? r.wireBytes;
       r.drain = this.client.drainResult;
       if (r.lanes && (r.peakLanes !== r.lanes || r.parsedFrames !== r.frames || r.skippedFrames ||
           r.underruns || final.undecodableFrames || final.abandonedChunks)) {
         return this.end('fail', 'Check the lane count, parsed frames and relay interruptions.');
       }
       if (this.client.drainResult !== 'drained') return this.end('fail', 'Relay did not confirm the final drain.');
+      if (r.catchUpMs > Math.max(5000, duration * 0.05)) {
+        return this.end('fail', 'All video arrived, but the upload needed extra time after encoding stopped. This rate was not sustained.');
+      }
       const warning = r.peakAgeMs > 5000 ? 'Upload recovered after a backlog. ' : '';
       this.end('pass', warning + 'Upload and drain confirmed. Viewer playback and spare capacity are unverified.');
     } catch (error) {
       this.end('incomplete', error instanceof RelayError ? error.message : 'Could not run the test. Check the relay connection and FFmpeg.');
     } finally {
       clearInterval(timer);
-      clearInterval(telemetry);
       clearTimeout(timeout);
       loop.stop();
       this.cancelEncoder?.();
       if (!this.client.drainResult) this.client.abort();
+      stopTelemetry?.();
     }
   }
 }

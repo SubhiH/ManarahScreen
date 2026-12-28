@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
-import { RelayClient } from './relay';
+import { RelayClient, type EncoderDiagnostics } from './relay';
 import { startLoopMonitor, streamEvent, streamFailure } from './stream-log';
 
 /**
@@ -117,6 +117,15 @@ const FULL_HD = relayLevels(1080, [4500, 3000, 2000, 1400, 1000, 700]);
 export function encoderOptions(relay: boolean, fast = false) {
   return relay ? ['-preset', fast ? 'veryfast' : 'medium', '-bf', '2']
     : ['-preset', 'veryfast', '-tune', 'zerolatency'];
+}
+
+// Keep the same VBV ceiling and two-second buffer. Live relay video can
+// spend fewer bits on still scenes. Synthetic capacity tests stay fixed-rate.
+export function liveRateOptions(relay: boolean, kbps: number) {
+  return [
+    ...(relay ? ['-crf', '18'] : ['-b:v', kbps + 'k']),
+    '-maxrate', kbps + 'k', '-bufsize', kbps * 2 + 'k',
+  ];
 }
 const TOP_LEVEL: Record<StreamQuality, number> = { '1080p': 0, '720p': 1 };
 /** What one copy needs from the upload, kbit/s: video + audio + a little for packaging. */
@@ -261,6 +270,7 @@ type Run = {
   nextSeq: number;
   silentAudio: boolean;
   sourceFps?: number;
+  camera?: { width: number; height: number };
   startedAt: number;
   /** Latest mic level from the display (dBFS); undefined if it doesn't measure. */
   soundLevel?: number;
@@ -293,21 +303,26 @@ export function cpuTotals() {
 
 /** The admin preview is paused during broadcasts and path tests. Measure
  * FFmpeg production separately from media the relay has confirmed. */
-export function monitorUpload(client: RelayClient, encoder: () => { level: number; speed?: number }) {
+export function monitorUpload(client: RelayClient, encoder: () => EncoderDiagnostics) {
   let cpu = cpuTotals(), bytes = client.encodedBytes, at = performance.now();
-  return setInterval(() => {
+  const loop = startLoopMonitor();
+  const report = () => {
     const now = performance.now(), current = cpuTotals();
     const percent = Math.round(100 * (1 - (current.idle - cpu.idle) / Math.max(1, current.total - cpu.total)));
-    const { level, speed } = encoder();
-    client.diagnostics(level, Math.round((client.encodedBytes - bytes) * 8 / (now - at)), percent, speed);
+    const source = encoder();
+    client.diagnostics(source.level, Math.round((client.encodedBytes - bytes) * 8 / Math.max(1, now - at)), percent,
+      source.speed, { ...source, loopMaxMs: loop.sample()?.eventLoopMaxMs });
     cpu = current;
     bytes = client.encodedBytes;
     at = now;
-  }, 5000);
+  };
+  const timer = setInterval(report, 5000);
+  client.beforeStop = report;
+  return () => { client.beforeStop = undefined; clearInterval(timer); loop.stop(); };
 }
 
 export class Streamer {
-  private telemetry?: NodeJS.Timeout;
+  private telemetry?: () => void;
   private on = false;
   private relay?: RelayClient;
   private drain?: { id: string; deadline: number; relay: RelayClient; force: () => void };
@@ -327,6 +342,8 @@ export class Streamer {
   }
 
   private async finishRelay(relay: RelayClient, run: Run | null) {
+    const stopTelemetry = this.telemetry;
+    this.telemetry = undefined;
     // Keep the old encoder paired with its own socket through stdout EOF.
     // No further display chunks can enter this run after stopAll().
     let flushFailed = false;
@@ -357,8 +374,10 @@ export class Streamer {
         });
       });
     }
+    const finishing = relay.stop();
     drain.deadline = Date.now() + relay.drainMs;
-    await relay.stop();
+    await finishing;
+    stopTelemetry?.();
     const stats = relay.stats();
     const result = relay.drainResult === 'immediate' ? 'immediate' :
       flushFailed ? 'encoder_incomplete' : relay.drainResult ?? 'interrupted';
@@ -467,6 +486,10 @@ export class Streamer {
     this.cpu = cpuTotals();
     if (relay) this.telemetry = monitorUpload(relay, () => ({
       level: this.levels[this.level].videoKbps, speed: parseFloat(this.run?.speed ?? ''),
+      height: this.levels[this.level].height, cameraWidth: this.run?.camera?.width,
+      cameraHeight: this.run?.camera?.height, cameraFps: this.run?.sourceFps,
+      encoderFps: this.run?.fps, fastPreset: this.fastPreset, sourceGapMs: this.run?.maxGapMs,
+      droppedFrames: this.run?.droppedFrames,
     }));
     this.watchdog = setInterval(() => {
       this.checkSource();
@@ -588,6 +611,7 @@ export class Streamer {
       return { ok: false, reason: 'out of sequence — start a new recording' };
     }
     const run = this.run!;
+    if (seq === 0) run.camera = piece.camera;
     run.nextSeq = seq + 1;
     run.sourceFps = piece.sourceFps;
     const now = Date.now();
@@ -1008,9 +1032,7 @@ export class Streamer {
       '-c:v', 'libx264',
       ...options,
       '-profile:v', 'high',
-      '-b:v', `${kbps}k`,
-      '-maxrate', `${kbps}k`,
-      '-bufsize', `${kbps * 2}k`,
+      ...liveRateOptions(!!this.relay?.enhanced, kbps),
       '-g', String(FPS * 2),
       '-keyint_min', String(FPS * 2),
       '-sc_threshold', '0',
@@ -1032,7 +1054,8 @@ export class Streamer {
     this.pressureSamples = 0;
     this.sampledAt = run.startedAt;
     this.cpu = cpuTotals();
-    streamEvent('encoder.start', { height: q.height, targetKbps: kbps, silentAudio, preset: run.preset, bFrames: this.relay?.enhanced ? 2 : 0 });
+    streamEvent('encoder.start', { height: q.height, targetKbps: kbps, silentAudio, preset: run.preset,
+      bFrames: this.relay?.enhanced ? 2 : 0, crf: this.relay?.enhanced ? 18 : undefined });
     this.log(
       `encoder started (${q.height}p at ${kbps} kbps${silentAudio ? ', no mic: silent audio' : ''}, recording ${session.slice(0, 8)})`,
     );
@@ -1262,7 +1285,6 @@ export class Streamer {
     const drain = this.relay ? this.finishRelay(this.relay, this.run) : undefined;
     this.relay = undefined;
     this.lease = null;
-    clearInterval(this.telemetry);
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = null;
     this.stopEncoder();

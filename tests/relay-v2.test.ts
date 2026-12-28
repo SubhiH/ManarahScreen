@@ -5,9 +5,9 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { RelayClient } from '../server/relay';
-import { frame } from '../server/relay-v2';
+import { frame, QUEUE_BYTES, QUEUE_MS } from '../server/relay-v2';
 import { videoTestArgs } from '../server/relay-test';
-import { encoderOptions, planStreamStart, resolveFfmpeg, Streamer } from '../server/stream';
+import { encoderOptions, liveRateOptions, planStreamStart, resolveFfmpeg, Streamer } from '../server/stream';
 
 async function until(done: () => boolean) {
   for (let i = 0; i < 300; i++) {
@@ -130,8 +130,6 @@ test('a relay encoder replacement and normal stop both flush the delayed frames'
     assert.ok(r.ok);
   }
   const drain = streamer.stop();
-  await until(() => messages.some(m => m.type === 'stop'));
-  const last = Number(messages.find(m => m.type === 'stop')!.seq);
   const ordered = new Map<number, Buffer>();
   let through = 0;
   await until(() => {
@@ -139,8 +137,13 @@ test('a relay encoder replacement and normal stop both flush the delayed frames'
     const before = through;
     while (ordered.has(through + 1)) through++;
     if (through > before) ack(through);
-    return through === last;
+    return messages.some(m => m.type === 'stop' && m.seq === through);
   });
+  const snapshot = messages.find(m => m.type === 'pc' && m.finishing);
+  assert.ok(snapshot);
+  assert.equal(snapshot.height, 720);
+  assert.equal(snapshot.encodedBytes, client.encodedBytes);
+  assert.ok(messages.indexOf(snapshot) < messages.findIndex(m => m.type === 'stop'));
   send({ type: 'stopped', result: 'complete' });
   await drain;
   assert.equal(streamer.drainResult()?.result, 'drained');
@@ -239,19 +242,136 @@ test('an invalid receipt cannot acknowledge unsent video', async t => {
   assert.equal(client.stats().receivedBytes, 0);
 });
 
-test('the 12 MiB limit skips the oldest half and reports the exact gap', async t => {
+test('a minute at 5 Mbps fits and the 48 MiB safety limit reports the exact gap', async t => {
   const { client, messages, send } = await fixture(t, 1);
   await client.connectTestVideo();
-  client.write(Buffer.alloc(12 * 1024 * 1024 + 1));
+  const minute = 5_000_000 * 60 / 8;
+  client.write(Buffer.alloc(minute));
+  assert.equal(client.stats().dropped, 0);
+  assert.equal(client.pendingBytes, minute);
+  client.write(Buffer.alloc(QUEUE_BYTES - minute + 1));
   await until(() => messages.some(m => m.type === 'skip'));
   const gap = client.stats().lastGap!;
   assert.equal(gap.firstSeq, 1);
   assert.equal(messages.find(m => m.type === 'skip')!.to, gap.lastSeq! + 1);
   assert.equal(gap.pendingBytes + client.pendingBytes, client.encodedBytes);
-  assert.ok(client.pendingBytes <= 6 * 1024 * 1024);
+  assert.equal(client.stats().peakBytes, QUEUE_BYTES + 1);
+  assert.equal('reason' in gap && gap.reason, 'bytes');
+  assert.ok(client.pendingBytes <= QUEUE_BYTES / 2);
   assert.equal(client.stats().dropped, gap.lastSeq);
   const stop = client.abort();
   await until(() => messages.some(m => m.type === 'stop'));
   send({ type: 'stopped', result: 'cut' });
   await stop;
+});
+
+test('live relay uses capped quality while Direct and synthetic loads retain their target rates', () => {
+  assert.deepEqual(liveRateOptions(true, 1400), ['-crf', '18', '-maxrate', '1400k', '-bufsize', '2800k']);
+  assert.deepEqual(liveRateOptions(false, 3000), ['-b:v', '3000k', '-maxrate', '3000k', '-bufsize', '6000k']);
+  const { args } = videoTestArgs(180, 4500);
+  assert.equal(args.includes('-crf'), false);
+  assert.equal(args[args.indexOf('-minrate') + 1], '4500k');
+});
+
+test('PC log separates relay traffic, in-order acknowledgments and pieces held behind a gap', async t => {
+  const { client, send, ack, pieces, messages } = await fixture(t, 8);
+  await client.connectTestVideo();
+  client.write(Buffer.alloc(32768));
+  await until(() => pieces.length === 2);
+  ack(0, 2, [[1, 1]]);
+  send({ type: 'status', receivedBytes: 33200, destinations: [], buffer: { receiveKbps5: 2450, receiveKbps30: 2510 } });
+  await until(() => client.stats().wireKbps30 === 2510);
+  assert.equal(client.stats().receivedBytes, 0);
+  assert.equal(client.stats().heldBytes, 16384);
+  assert.equal(client.stats().flightBytes, 16384);
+  client.diagnostics(4500, 4700, 23, 1, {
+    level: 4500, height: 1080, cameraWidth: 1920, cameraHeight: 1080, cameraFps: 30, encoderFps: 30,
+    loopMaxMs: 22, fastPreset: false, sourceGapMs: 250, droppedFrames: 0,
+  });
+  await until(() => messages.some(m => m.type === 'pc'));
+  const { type, ...pc } = messages.find(m => m.type === 'pc')!;
+  assert.equal(pc.wireBytes, 33200);
+  assert.equal(pc.wireKbps5, 2450);
+  assert.equal(pc.confirmedBytes, 0);
+  assert.equal(pc.queueBytes, 32768);
+  assert.equal(pc.queueLimitMs, 60000);
+  assert.equal(pc.cameraWidth, 1920);
+  assert.equal(pc.height, 1080);
+  assert.ok(Object.keys(pc).length + 2 <= 40); // Both rate windows are still warming up.
+  for (const [key, value] of Object.entries(pc)) {
+    assert.match(key, /^[A-Za-z][A-Za-z0-9]{0,30}$/);
+    assert.ok(Number.isFinite(value) || typeof value === 'boolean');
+  }
+  ack(2);
+  await until(() => client.stats().receivedBytes === 32768);
+  assert.equal(client.stats().heldBytes, 0);
+  assert.equal(client.stats().flightBytes, 0);
+});
+
+test('normal stop lets a backlog arrive before starting the relay stop timer', async t => {
+  const { client, messages, pieces, ack, send } = await fixture(t, 8);
+  await client.connectTestVideo();
+  await until(() => client.stats().lanes === 8);
+  client.write(Buffer.alloc(64 * 16384));
+  const done = client.stop();
+  assert.ok(client.drainMs > QUEUE_MS);
+  let through = 0;
+  const received = new Set<number>();
+  await until(() => {
+    if (through === 64) return true;
+    assert.ok(!messages.some(m => m.type === 'stop'));
+    for (const p of pieces) received.add(p.data.readUInt32BE(4));
+    const before = through;
+    while (received.has(through + 1)) through++;
+    if (through > before) ack(through);
+    return false;
+  });
+  await until(() => messages.some(m => m.type === 'stop' && m.seq === 64));
+  send({ type: 'stopped', result: 'complete' });
+  await done;
+  assert.equal(client.drainResult, 'drained');
+});
+
+test('an immediate stop can cancel a pending upload', async t => {
+  const { client, messages, send } = await fixture(t, 8);
+  await client.connectTestVideo();
+  client.write(Buffer.alloc(1024 * 1024));
+  const done = client.stop();
+  void client.abort();
+  await until(() => messages.some(m => m.type === 'stop' && m.now));
+  send({ type: 'stopped', result: 'cut' });
+  await done;
+  assert.equal(client.drainResult, 'immediate');
+});
+
+test('catch-up respects the relay reserve and resumes as the reserve plays out', async t => {
+  const { client, send, pieces, ack } = await fixture(t, 8);
+  await client.connectTestVideo();
+  await until(() => client.stats().lanes === 8);
+  send({ type: 'status', reserveMs: 29000, destinations: [] });
+  await until(() => client.stats().reserveMs === 29000);
+  client.write(Buffer.alloc(1024));
+  assert.equal(client.stats().unsentBytes, 1024);
+  send({ type: 'status', reserveMs: 27000, destinations: [] });
+  ack(0);
+  await until(() => pieces.length === 1);
+  assert.equal(client.stats().unsentBytes, 0);
+  assert.equal(client.stats().flightBytes, 1024);
+});
+
+test('the oldest unconfirmed piece expires after a minute even under the byte limit', async t => {
+  const { client } = await fixture(t, 8);
+  await client.connectTestVideo();
+  const now = performance.now.bind(performance);
+  let extra = 0;
+  t.mock.method(performance, 'now', () => now() + extra);
+  client.write(Buffer.alloc(1024));
+  extra = 35_000;
+  assert.ok(client.stats().queueAgeMs > 30_000);
+  assert.equal(client.stats().dropped, 0);
+  extra = QUEUE_MS + 10;
+  await until(() => client.stats().dropped === 1);
+  const gap = client.stats().lastGap!;
+  assert.equal('reason' in gap && gap.reason, 'time');
+  assert.equal(client.pendingBytes, 0);
 });

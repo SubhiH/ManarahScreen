@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import type { DestinationId, DestinationStatus } from './stream';
-import { RelayV2, DRAIN_MS, type Drain } from './relay-v2';
+import { RelayV2, DRAIN_MS, QUEUE_MS, type Drain } from './relay-v2';
 import { RelayQueue } from './relay-queue';
 import { streamEvent } from './stream-log';
 
@@ -44,6 +44,7 @@ function observations(m: Record<string, unknown>) {
   return {
     tooSlow: m.tooSlow === true, pace: measurement(b?.pace), fillSeconds: measurement(b?.fillSeconds),
     wireBytes: counter(m.receivedBytes), recoveredChunks: counter(m.recoveredChunks),
+    wireKbps5: counter(b?.receiveKbps5), wireKbps30: counter(b?.receiveKbps30),
     abandonedChunks: counter(m.abandonedChunks), recoveredFrames: counter(m.recoveredFrames),
     rttMs: counter(trip?.last), underruns: counter(b?.underruns), underrunSeconds: measurement(b?.underrunSeconds),
     undecodableFrames: counter(b?.undecodableFrames), longestGapMs: counter(b?.longestGapMs),
@@ -52,6 +53,12 @@ function observations(m: Record<string, unknown>) {
 }
 
 type Receipt = { at: number; bytes: number };
+
+export type EncoderDiagnostics = {
+  level: number; speed?: number; height?: number; cameraWidth?: number; cameraHeight?: number;
+  cameraFps?: number; encoderFps?: number; loopMaxMs?: number; fastPreset?: boolean;
+  sourceGapMs?: number; droppedFrames?: number;
+};
 
 /** Reports are cumulative within one socket. A brief reading is useful for
  * diagnostics, but only trust sustained progress for a multi-level change. */
@@ -122,14 +129,15 @@ export class RelayClient {
     return this.negotiated && (this.connected || (this.transport?.losses ?? this.disconnects) > 0);
   }
   get enhanced() { return !!this.transport; }
-  get drainMs() { return this.enhanced ? DRAIN_MS : 15_000; }
+  get drainMs() { return this.transport ? DRAIN_MS + (this.transport.waitingToStop ? QUEUE_MS : 0) : 15_000; }
   private supportsPc = false;
   supportsV2 = false;
   readonly testId = randomUUID();
   private produced = 0;
   get encodedBytes() { return this.produced; }
+  beforeStop?: () => void;
 
-  diagnostics(level: number, encodedKbps: number, cpuPercent: number, encoderSpeed?: number) {
+  diagnostics(level: number, encodedKbps: number, cpuPercent: number, encoderSpeed?: number, source?: EncoderDiagnostics) {
     const stats = this.stats();
     const message = {
       type: 'pc', level, encodedKbps, cpuPercent, previewOpen: false,
@@ -138,7 +146,22 @@ export class RelayClient {
       droppedBytes: stats.lostBytes,
     };
     if (this.transport) {
-      this.transport.send({ ...message, resent: this.transport.resent, dropped: this.transport.dropped });
+      // Relay accepts 40 numbers/booleans. Explicit allowlist: no URLs, keys,
+      // titles, destination objects or raw error strings on the control socket.
+      const reason = this.transport.gap?.reason;
+      const pc = {
+        ...message, resent: this.transport.resent, dropped: this.transport.dropped,
+        encodedBytes: this.produced, confirmedBytes: stats.receivedBytes, wireBytes: stats.wireBytes,
+        wireKbps5: stats.wireKbps5, wireKbps30: stats.wireKbps30,
+        confirmedKbps5: stats.receiveKbps, confirmedKbps30: stats.receive30sKbps,
+        ...this.transport.flow, lanes: stats.lanes, laneLosses: stats.laneLosses, disconnects: stats.disconnects,
+        skipReason: reason === 'time' ? 1 : reason === 'bytes' ? 2 : reason === 'pieces' ? 3 : 0,
+        finishing: this.ended && !this.transport.waitingToStop, height: source?.height, cameraWidth: source?.cameraWidth,
+        cameraHeight: source?.cameraHeight, cameraFps: source?.cameraFps, encoderFps: source?.encoderFps,
+        loopMaxMs: source?.loopMaxMs, fastPreset: source?.fastPreset, sourceGapMs: source?.sourceGapMs,
+        droppedFrames: source?.droppedFrames,
+      };
+      this.transport.send(pc);
       return;
     }
     // The original v1 server closes on any unrecognized control.
@@ -230,6 +253,7 @@ export class RelayClient {
           ...this.config, sessionId: this.sessionId, lanes: this.lanes,
           testId: this.videoTest ? this.testId : undefined,
           ready: () => this.updateTargets(this.targets),
+          beforeStop: () => this.beforeStop?.(),
           status: m => this.observe(m),
         });
         try { await this.transport.connect(); }
@@ -483,6 +507,7 @@ export class RelayClient {
     const disconnects = v2?.losses ?? this.disconnects;
     return {
       ...this.metrics,
+      ...v2?.flow,
       reserveMs: this.reserveMs, skippedFrames: this.skippedFrames, framesParsed: this.framesParsed,
       protocol: v2 ? 2 : 1, targetSeconds: v2 ? 20 : 8, queueAgeMs: v2?.age ?? this.queue.age(now),
       lanes: v2?.openLanes, peakLanes: v2?.peakLanes, laneLosses: v2?.laneLosses, problem: v2?.problem,

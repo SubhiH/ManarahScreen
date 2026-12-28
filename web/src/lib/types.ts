@@ -151,6 +151,8 @@ export type VideoReport = {
   testId: string; seconds: number; videoKbps: number; at: number; phase: string; frames: number;
   elapsedMs: number; peakAgeMs: number; encodedBytes: number; receivedBytes: number;
   encodedKbps?: number; receiveKbps?: number; note?: string;
+  wireKbps5?: number; wireKbps30?: number; wireBytes?: number; confirmedAvgKbps?: number;
+  peakBytes?: number; dropped?: number; abandonedChunks?: number; catchUpMs?: number;
 };
 
 /** Keep in sync with StreamOverview in server/stream-control.ts. */
@@ -176,6 +178,7 @@ export type StreamStatus = {
     lastGap?: { at: number; ageMs: number; pendingBytes: number };
     connected: boolean; behind: number; pendingBytes: number;
     disconnects: number; recentlyDropped: boolean; mediaSeconds: number; receiveKbps?: number;
+    wireKbps5?: number; wireKbps30?: number; queueLimitMs?: number; queueLimitBytes?: number;
   };
   nextStart?: { copies: number; height: number; videoKbps: number; totalKbps: number; overBudget: boolean };
   receiving: boolean;

@@ -6,9 +6,32 @@ The PC offers Direct and Relay. Relay requires protocol v2. The website team's `
 
 - Probe using the v1 handshake to confirm v2 support before opening a session. If v2 is missing, report the problem and stop. Switching to Direct requires operator selection.
 - Use the same authenticated endpoint for control and eight video connections. Send destinations only on control. Video tests always send an empty list. The public test ID and private broadcast session ID are separate.
-- Split one encode into numbered pieces of at most 16 KiB. Only contiguous acknowledgments release stored media. Selective acknowledgments release connection capacity. Resume the same session after a connection loss and log skips when the PC queue exceeds 30 seconds or 12 MiB.
-- Fill the 20-second reserve before forwarding. Maintain the initial picture size (720p by default, optionally 1080p). Flush the encoder before incrementing the recording number for a bitrate or preset change. Allow 45 seconds for the final stop confirmation before closing platform broadcasts.
+- Split one encode into numbered pieces of at most 16 KiB. Only contiguous acknowledgments release stored media. Selective acknowledgments release connection capacity. Resume the same session after a connection loss. The relay still has 30 seconds of grace when all connections are gone.
+- The PC keeps up to 60 seconds of unconfirmed data with safety limits of 48 MiB and 16,384 pieces. When a limit is reached, trim back to half the limits and signal `skip`. Use one second of measured acknowledgments per lane as the target window, within 32–512 KiB. Pause catch-up sends while the reported reserve is at least 28 seconds to avoid overrunning the relay. These are sender tuning changes to the original v2 recommendations. No wire format changes are needed.
+- Fill the 20-second reserve before forwarding. Maintain the initial picture size (720p by default, optionally 1080p). Flush the encoder before incrementing the recording number for a bitrate or preset change. Allow up to 60 seconds for a substantial backlog before sending `stop`, then 45 seconds for confirmation. The relay only allows 10 seconds for missing pieces after `stop`. Immediate stop bypasses the wait.
 - Send `pc` diagnostics every five seconds during uploads. Pause the Admin preview during tests and broadcasts.
+
+## Reading Azure diagnostics
+
+Run [STREAMING_DIAGNOSTICS.kql](STREAMING_DIAGNOSTICS.kql) in the MIC relay Log Analytics workspace. The default view covers 24 hours. Filter by setting `wanted` to a test ID or the short relay session ID. Stored events may take a few minutes to appear. A blank field means no measurement was available. For per-connection speeds and delays, check the relay's `metrics.upload` and `session.closed.upload` for that time period.
+
+| `pc` fields | Interpretation |
+| --- | --- |
+| `level`, `height`, `encodedKbps`, `encodedBytes` | Video target, output height and actual encoder traffic including audio and packaging. |
+| `wireBytes`, `wireKbps5`, `wireKbps30` | Latest relay status including message headers and duplicate pieces. Status arrives every second, independently of acknowledgments. Use `session.closed.averageKbps` for the relay’s final average. |
+| `confirmedBytes`, `confirmedKbps5`, `confirmedKbps30` | Contiguous payload confirmed by the relay. Rate windows need time to fill. |
+| `queueMs`, `queueBytes`, `peakAgeMs`, `peakBytes`, `queueLimitMs`, `queueLimitBytes` | Age of oldest piece, pending bytes, peaks and limits. These do not measure end-to-end viewer delay. |
+| `unsentBytes`, `flightBytes`, `heldBytes` | Breakdown of queue bytes into waiting for a lane, sent without a receipt, and received out of order. A growing held count suggests a missing earlier piece. |
+| `socketBytes`, `windowBytes`, `lanes`, `laneLosses`, `disconnects` | Bytes buffered locally by WebSockets, aggregate lane allowance, active lanes, lane losses and control disconnects. A small socket buffer alone cannot prove delivery. |
+| `resent`, `dropped`, `droppedBytes`, `skipReason` | Retries, discarded pieces and bytes, and latest limit hit (0 none, 1 time, 2 bytes, 3 piece count). Compare with `upload.gap` and final abandoned pieces. |
+| `cameraWidth`, `cameraHeight`, `cameraFps`, `encoderFps`, `encoderSpeed`, `droppedFrames`, `sourceGapMs` | Camera dimensions and incoming frames, FFmpeg throughput and drops, and peak browser chunk gap in the current sample. Camera readings apply only to live video. |
+| `cpuPercent`, `loopMaxMs`, `fastPreset`, `previewOpen`, `finishing` | Host CPU, longest Node event-loop timer interval (20 ms sampling), fallback preset, preview state and stop phase. |
+
+Reports use the existing numeric and boolean allowlist (40 fields maximum). They never include camera images, audio, titles, passwords or platform URLs. The PC sends an extra snapshot before `stop`. The relay currently rate-limits PC reports to one per 4.5 seconds. A final snapshot can be suppressed, especially on a short failure. Local logs and the relay's own final counts complement those samples.
+
+**Optional relay improvement for the website developer**
+
+Allow the first `pc` message with `finishing: true` through the diagnostics rate limit once per authenticated v2 session, retaining the numeric and boolean filters and the field cap. Continue throttling all other reports. This preserves the final PC queue and skip reason if the test ends between samples. No acknowledgment or video protocol changes are needed.
 
 ## Original v1 handoff
 

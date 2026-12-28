@@ -874,9 +874,17 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
               {r.drain && <> · stop result {r.drain}</>}</p>
           )}
           <p>{Math.floor(r.elapsedMs / 1000)}s · {r.frames.toLocaleString()} / {(r.seconds * 30).toLocaleString()} source frames
-            {r.encodedKbps !== undefined && <> · encoded {fmtMbps(r.encodedKbps)}</>}
-            {r.receiveKbps !== undefined && <> · received {fmtMbps(r.receiveKbps)}</>}
-            {' '}· oldest pending upload peaked at {(r.peakAgeMs / 1000).toFixed(1)}s</p>
+            {r.encodedKbps !== undefined && <> · encoded {fmtMbps(r.encodedKbps)} average</>}
+            {r.confirmedAvgKbps !== undefined && <> · confirmed in order {fmtMbps(r.confirmedAvgKbps)} average</>}
+            {r.confirmedAvgKbps === undefined && r.receiveKbps !== undefined && <> · previously reported confirmation rate {fmtMbps(r.receiveKbps)}</>}
+          </p>
+          {r.wireKbps5 !== undefined && <p>Relay input including retries · {fmtMbps(r.wireKbps5)} over 5s
+            {r.wireKbps30 !== undefined && <> · {fmtMbps(r.wireKbps30)} over 30s</>}</p>}
+          <p>Peak PC queue · {(r.peakAgeMs / 1000).toFixed(1)}s
+            {r.peakBytes !== undefined && <> · {(r.peakBytes / 1048576).toFixed(1)} MiB</>}
+            {!!r.dropped && <> · {r.dropped} pieces discarded</>}
+            {!!r.abandonedChunks && <> · {r.abandonedChunks} missing at relay</>}
+            {r.catchUpMs !== undefined && <> · { (r.catchUpMs / 1000).toFixed(1) }s to finish uploading</>}</p>
           {r.phase === 'pass' && r.encodedKbps && <p>Allow at least {(Math.ceil(Math.max(r.encodedKbps, (r.videoKbps + 128) * 1.08) / 8) / 100).toFixed(2)} Mbps sustained upload with 20% headroom.</p>}
           <p>{r.receivedBytes.toLocaleString()} / {r.encodedBytes.toLocaleString()} bytes confirmed · Test ID <code className="break-all">{r.testId}</code></p>
         </details>
@@ -1378,7 +1386,7 @@ function RelayCheck({ st }: { st: StreamStatus }) {
   const unstable = r.recentlyDropped && r.disconnects >= 2 && !live;
   const filling = r.protocol === 2 && r.fillSeconds === undefined && !live;
   const stalled = !live && !filling && r.mediaSeconds >= (r.fillSeconds ?? 0) + 25;
-  const rate = r.receiveKbps !== undefined ? ` · receiving ${fmtMbps(r.receiveKbps)}` : '';
+  const rate = r.connected && r.wireKbps5 !== undefined ? ` · relay input ${fmtMbps(r.wireKbps5)} (5s)` : '';
   const drops = r.disconnects ? ` · ${r.disconnects} disconnect${r.disconnects === 1 ? '' : 's'}` : '';
   const text = r.problem ?? (!r.connected ? 'Connecting to the relay…'
     : filling ? 'Building the video reserve before going live'
@@ -1388,6 +1396,9 @@ function RelayCheck({ st }: { st: StreamStatus }) {
     : r.mediaSeconds ? 'Waiting for platform output' : 'Connected · waiting for video');
   return (
     <StatusRow label="Relay" tone={r.problem || unstable || stalled ? 'bad' : live && r.connected ? 'ok' : 'wait'} text={text + rate + drops}>
+      {r.connected && r.receiveKbps !== undefined && <span>Confirmed in order {fmtMbps(r.receiveKbps)} (about 5s).
+        {r.wireKbps30 !== undefined && <> Relay input {fmtMbps(r.wireKbps30)} over 30s including retries.</>}</span>}
+      {r.queueLimitBytes && r.queueLimitMs && <span>PC queue · {(r.pendingBytes / 1048576).toFixed(1)} of {r.queueLimitBytes / 1048576} MiB · {r.queueLimitMs / 1000}s limit</span>}
       <span>Relay · {r.targetSeconds}s target · oldest unconfirmed upload {(r.queueAgeMs / 1000).toFixed(1)}s.
         {' '}{r.reserveMs === undefined ? 'Reserve unavailable' : `Measured reserve ${(r.reserveMs / 1000).toFixed(1)}s`}.
         Viewer delay unmeasured.</span>
@@ -1410,7 +1421,7 @@ function UploadCheck({ st }: { st: StreamStatus }) {
   const live = st.destinations.filter((d) => d.state === 'live');
   if (!live.length && !st.relay) return null;
   const behind = st.relay?.behind ?? Math.max(0, ...live.map((d) => d.behind ?? 0));
-  const what = `${q.height}p, ${fmtMbps(q.videoKbps)}${st.relay ? ' to relay' : live.length > 1 ? ' to each platform' : ''}`;
+  const what = `${q.height}p, ${st.relay ? 'up to ' : ''}${fmtMbps(q.videoKbps)}${st.relay ? ' to relay' : live.length > 1 ? ' to each platform' : ''}`;
   if (q.changing) {
     return (
       <StatusRow

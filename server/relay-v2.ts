@@ -4,7 +4,10 @@ import { streamEvent } from './stream-log';
 // MIC PROTOCOL.md and the relay's tools/sender.mjs. Only the control socket
 // sees destinations. Lanes share one ordered stream, never one copy per lane.
 const PIECE = 16 * 1024;
-const LIMIT = 12 * 1024 * 1024;
+// 60 s at 5 Mbps needs ~36 MiB. Leave room for audio, packaging and bursts.
+export const QUEUE_MS = 60_000;
+export const QUEUE_BYTES = 48 * 1024 * 1024;
+const PIECE_LIMIT = 16_384;
 const WINDOW = 48 * 1024;
 export const DRAIN_MS = 45_000;
 export type Drain = 'drained' | 'missing' | 'interrupted' | 'immediate' | 'timeout' | 'empty';
@@ -19,6 +22,7 @@ type Lane = {
 type Options = {
   endpoint: string; key: string; sessionId: string; testId?: string; lanes: 1 | 8;
   ready: () => void; status: (report: Record<string, unknown>) => void;
+  beforeStop?: () => void;
 };
 const delay = (attempt: number) => Math.min(8000, 500 * 2 ** Math.min(attempt, 4)) * (0.75 + Math.random() / 2);
 const validSeq = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff;
@@ -38,6 +42,8 @@ export class RelayV2 {
   private retry?: NodeJS.Timeout;
   private ticker?: NodeJS.Timeout;
   private giveUp?: NodeJS.Timeout;
+  private finishingUpload?: NodeJS.Timeout;
+  private holdUntil = 0;
   private attempts = 0;
   private lastHeard = 0;
   private readonly start = performance.now();
@@ -58,6 +64,9 @@ export class RelayV2 {
   result?: Drain;
   problem?: string;
   pending = 0;
+  peakBytes = 0;
+  peakAgeMs = 0;
+  private held = 0;
   acknowledged = 0;
   confirmedBytes = 0;
   lostBytes = 0;
@@ -67,7 +76,8 @@ export class RelayV2 {
   laneLosses = 0;
   restarts = 0;
   lastLoss = 0;
-  gap?: { at: number; ageMs: number; pendingBytes: number; firstSeq: number; lastSeq: number };
+  gap?: { at: number; ageMs: number; pendingBytes: number; firstSeq: number; lastSeq: number;
+    reason: 'time' | 'bytes' | 'pieces' };
 
   constructor(private options: Options) {
     this.lanes = Array.from({ length: options.lanes }, (_, i) => ({
@@ -81,6 +91,17 @@ export class RelayV2 {
   get age() { return this.oldest ? this.now() - this.oldest.at : 0; }
   get openLanes() { return this.lanes.filter(l => l.ready).length; }
   get peakLanes() { return this.lanePeak; }
+  get waitingToStop() { return !!this.finishingUpload; }
+  get flow() {
+    const flightBytes = this.lanes.reduce((sum, l) => sum + l.outstanding, 0);
+    return {
+      flightBytes, heldBytes: this.held, unsentBytes: this.pending - this.held - flightBytes,
+      windowBytes: this.lanes.reduce((sum, l) => sum + (l.ready ? l.window : 0), 0),
+      socketBytes: this.lanes.reduce((sum, l) => sum + (l.socket?.bufferedAmount ?? 0), 0),
+      peakBytes: this.peakBytes, peakAgeMs: this.peakAgeMs,
+      queueLimitMs: QUEUE_MS, queueLimitBytes: QUEUE_BYTES,
+    };
+  }
 
   record() { this.generation = (this.generation + 1) & 0xffff; }
 
@@ -92,7 +113,8 @@ export class RelayV2 {
       const seq = this.next++;
       this.pieces.set(seq, { seq, at, data, generation: this.generation, arrived: false });
       this.pending += data.length;
-      if (this.pending > LIMIT || this.pieces.size > 16_384) this.trim();
+      this.peakBytes = Math.max(this.peakBytes, this.pending);
+      if (this.pending > QUEUE_BYTES || this.pieces.size > PIECE_LIMIT) this.trim();
     }
     this.pump();
   }
@@ -108,22 +130,26 @@ export class RelayV2 {
   }
 
   private trim() {
-    if (this.pending <= LIMIT && this.age <= 30_000 && this.pieces.size <= 16_384) return;
-    const firstSeq = this.oldest!.seq, ageMs = this.age;
+    const ageMs = this.age;
+    this.peakAgeMs = Math.max(this.peakAgeMs, ageMs);
+    if (this.pending <= QUEUE_BYTES && ageMs <= QUEUE_MS && this.pieces.size <= PIECE_LIMIT) return;
+    const reason = this.pending > QUEUE_BYTES ? 'bytes' : ageMs > QUEUE_MS ? 'time' : 'pieces';
+    const firstSeq = this.oldest!.seq;
     let pendingBytes = 0;
     for (const p of this.pieces.values()) {
-      if (this.pending <= LIMIT / 2 && this.age <= 15_000 && this.pieces.size <= 8192) break;
+      if (this.pending <= QUEUE_BYTES / 2 && this.age <= QUEUE_MS / 2 && this.pieces.size <= PIECE_LIMIT / 2) break;
       this.release(p);
       this.pieces.delete(p.seq);
       this.pending -= p.data.length;
       this.skipTo = p.seq + 1;
-      if (!p.arrived) {
+      if (p.arrived) this.held -= p.data.length;
+      else {
         this.dropped++;
         this.lostBytes += p.data.length;
         pendingBytes += p.data.length;
       }
     }
-    this.gap = { firstSeq, lastSeq: this.skipTo - 1, at: Date.now(), ageMs, pendingBytes };
+    this.gap = { firstSeq, lastSeq: this.skipTo - 1, at: Date.now(), ageMs, pendingBytes, reason };
     streamEvent('relay.skip', this.gap);
     this.send({ type: 'skip', to: this.skipTo });
   }
@@ -150,7 +176,7 @@ export class RelayV2 {
   }
 
   private pump() {
-    if (this.result || this.cutting || this.drainLost) return;
+    if (this.result || this.cutting || this.drainLost || this.now() < this.holdUntil) return;
     for (const p of this.pieces.values()) {
       if (p.arrived || p.lane) continue;
       const lane = this.best(p.data.length);
@@ -188,10 +214,12 @@ export class RelayV2 {
       if (gap < missing.length && p.seq >= missing[gap][0]) continue;
       if (p.sentAt === undefined) throw Error();
       this.release(p, true);
+      if (!p.arrived) this.held += p.data.length;
       p.arrived = true;
       if (p.seq <= seq) {
         this.pieces.delete(p.seq);
         this.pending -= p.data.length;
+        this.held -= p.data.length;
         this.confirmedBytes += p.data.length;
       }
     }
@@ -199,7 +227,9 @@ export class RelayV2 {
     for (const l of this.lanes) {
       const span = now - l.rated;
       if (!l.ready || span < 1000) continue;
-      l.window = Math.min(512 * 1024, Math.max(32 * 1024, l.window * 0.7, l.confirmed * 2000 / span));
+      // A two-second window on a slow lane can queue a piece almost to the
+      // 2.5 s resend threshold. Allow four 250 ms ACK intervals instead.
+      l.window = Math.round(Math.min(512 * 1024, Math.max(32 * 1024, l.window * 0.7, l.confirmed * 1000 / span)));
       l.rated = now;
       l.confirmed = 0;
     }
@@ -209,6 +239,7 @@ export class RelayV2 {
       if (other) this.give(first, other);
     }
     this.pump();
+    if (this.finishingUpload && !this.pending && this.connected) this.beginDrain();
   }
 
   connect() {
@@ -274,6 +305,8 @@ export class RelayV2 {
               return;
             }
             this.restarts++;
+            this.held = 0;
+            this.holdUntil = 0;
             streamEvent('relay.history_lost', { firstSeq: requested });
             // Rejoin every lane to the new relay session before replay.
             for (const l of this.lanes) {
@@ -291,12 +324,18 @@ export class RelayV2 {
           if (this.skipTo > requested) this.send({ type: 'skip', to: this.skipTo });
           this.options.ready();
           for (const l of this.lanes) if (!l.socket && !l.timer) this.openLane(l);
-          if (this.draining) this.sendStop();
+          if (this.finishingUpload && !this.pending) this.beginDrain();
+          else if (this.draining && !this.finishingUpload) this.sendStop();
           this.first?.resolve();
           this.first = undefined;
           streamEvent('relay.connected', { protocol: 2, resumed: m.resumed, lanes: this.lanes.length });
         } else if (m.type === 'ack') this.ack(m.seq, m.highest, m.missing);
-        else if (m.type === 'status') this.options.status(m);
+        else if (m.type === 'status') {
+          // Pace catch-up when playback already has extra reserve. Let a
+          // missed status expire so it cannot wedge the upload.
+          this.holdUntil = validSeq(m.reserveMs) && m.reserveMs >= 28_000 ? this.now() + 1500 : 0;
+          this.options.status(m);
+        }
         else if (m.type === 'stopped' && this.draining) {
           switch (m.result) {
             case 'complete':
@@ -367,7 +406,16 @@ export class RelayV2 {
   }
 
   private sendStop() {
+    if (this.connected) this.options.beforeStop?.();
     this.send(this.cutting ? { type: 'stop', now: true } : { type: 'stop', seq: this.next - 1 });
+  }
+
+  private beginDrain() {
+    clearTimeout(this.finishingUpload);
+    this.finishingUpload = undefined;
+    this.sendStop();
+    clearTimeout(this.giveUp);
+    this.giveUp = setTimeout(() => this.end(this.cutting ? 'immediate' : 'timeout'), this.cutting ? 2000 : DRAIN_MS);
   }
 
   stop(now = false) {
@@ -376,11 +424,14 @@ export class RelayV2 {
       this.end(now ? 'immediate' : 'empty');
       return Promise.resolve();
     }
+    if (this.draining && (!now || this.cutting)) return this.draining;
     this.draining ??= new Promise<void>(resolve => { this.complete = resolve; });
     this.cutting ||= now;
-    this.sendStop();
-    if (now) clearTimeout(this.giveUp);
-    if (now || !this.giveUp) this.giveUp = setTimeout(() => this.end(this.cutting ? 'immediate' : 'timeout'), now ? 2000 : DRAIN_MS);
+    // The relay only waits ten seconds for missing data after 'stop'.
+    // Finish a substantial backlog before starting that countdown.
+    if (!now && this.pending && (!this.connected || this.age >= 2000 || this.pending > 512 * 1024)) {
+      this.finishingUpload = setTimeout(() => this.beginDrain(), QUEUE_MS);
+    } else this.beginDrain();
     return this.draining;
   }
 
@@ -393,6 +444,8 @@ export class RelayV2 {
     if (this.result) return;
     this.result = result;
     this.connected = false;
+    clearTimeout(this.finishingUpload);
+    this.finishingUpload = undefined;
     clearTimeout(this.giveUp);
     clearInterval(this.ticker);
     clearTimeout(this.retry);

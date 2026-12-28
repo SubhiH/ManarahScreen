@@ -1,0 +1,29 @@
+// One row per MIC relay session. Set wanted to a test ID or short session ID to filter.
+let wanted = "";
+AppServiceConsoleLogs
+| where TimeGenerated > ago(24h) and _ResourceId contains "mic-relay"
+| extend e = parse_json(ResultDescription)
+| extend sessionId = tostring(e.session), testId = tostring(e.test), eventName = tostring(e.event), atUtc = todatetime(e.at)
+| where isnotempty(sessionId) and (isempty(wanted) or sessionId == wanted or testId == wanted)
+| summarize
+    startedUtc = min(atUtc), lastUtc = max(atUtc),
+    outcome = take_anyif(tostring(e.result), eventName == "session.stopped"),
+    pcSamples = countif(eventName == "pc"),
+    height = max(toint(e.height)), targetKbps = max(toint(e.level)),
+    encodedKbps = tolong(round(avgif(toreal(e.encodedKbps), eventName == "pc" and toreal(e.encodedKbps) > 0 and tostring(e.finishing) != "true"))),
+    relayAverageKbps = maxif(tolong(e.averageKbps), eventName == "session.closed"),
+    lastConfirmedBytes = max(tolong(e.confirmedBytes)), lastEncodedBytes = max(tolong(e.encodedBytes)),
+    peakQueueMs = max(coalesce(tolong(e.peakAgeMs), tolong(e.queueMs))),
+    peakQueueBytes = max(coalesce(tolong(e.peakBytes), tolong(e.queueBytes))),
+    peakUnsentBytes = max(tolong(e.unsentBytes)), peakOutOfOrderBytes = max(tolong(e.heldBytes)),
+    maxCpuPct = maxif(toint(e.cpuPercent), eventName == "pc"), maxLoopMs = max(toint(e.loopMaxMs)),
+    minCameraFps = min(toint(e.cameraFps)), maxCameraHeight = max(toint(e.cameraHeight)),
+    peakLaneCount = max(toint(e.lanes)), laneLosses = max(toint(e.laneLosses)),
+    retransmits = max(tolong(e.resent)), recovered = max(tolong(e.upload.recovered)),
+    sampledDiscards = max(tolong(e.dropped)), finishingReports = countif(eventName == "pc" and tobool(e.finishing)),
+    skipReason = max(toint(e.skipReason)),
+    abandoned = max(tolong(e.upload.abandoned)), gaps = countif(eventName == "upload.gap"),
+    framesParsed = max(tolong(e.frames)), skipped = max(tolong(e.skippedFrames)),
+    unusable = max(tolong(e.undecodableFrames)), pauses = max(tolong(e.underruns))
+  by sessionId, testId
+| order by startedUtc desc
