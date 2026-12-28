@@ -817,6 +817,9 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
   );
 }
 
+const videoTestSelectCls = cn(inputCls,
+  'font-semibold disabled:cursor-not-allowed disabled:text-theme-text-dim [&>option]:bg-theme-bg [&>option]:text-theme-text');
+
 function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['uploadTests']>; locked: boolean }) {
   const qc = useQueryClient();
   const [lanes, setLanes] = useState(0);
@@ -836,17 +839,17 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
         Disconnect remote desktop during the five-second countdown. A real stream cancels the test.
       </p>
       <div className="flex flex-wrap items-center gap-2">
-        <select className={btnSecondary} aria-label="Test upload connections" value={lanes}
+        <select className={videoTestSelectCls} aria-label="Test upload connections" value={lanes}
           disabled={locked} onChange={e => setLanes(Number(e.target.value))}>
           <option value={0}>v1 · 1 connection</option>
           <option value={1}>v2 · 1 connection</option>
           <option value={8}>v2 · 8 connections</option>
         </select>
-        <select className={btnSecondary} aria-label="Test video bitrate" value={videoKbps}
+        <select className={videoTestSelectCls} aria-label="Test video bitrate" value={videoKbps}
           disabled={locked} onChange={e => setRate(Number(e.target.value))}>
           {[1400, 2000, 3000].map(rate => <option key={rate} value={rate}>{rate} kbps video</option>)}
         </select>
-        <select className={btnSecondary} aria-label="Test duration" value={seconds}
+        <select className={videoTestSelectCls} aria-label="Test duration" value={seconds}
           disabled={locked} onChange={e => setDuration(Number(e.target.value))}>
           <option value={180}>3 minutes</option>
           <option value={1800}>30 minutes</option>
