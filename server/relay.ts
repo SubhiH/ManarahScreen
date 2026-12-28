@@ -197,6 +197,7 @@ export class RelayClient {
     await this.connect();
   }
   private lastProgress = 0;
+  private lastStatus?: number;
   private firstMediaAt = 0;
   private rateSamples: Receipt[] = [];
   private longSamples: Receipt[] = [];
@@ -367,6 +368,7 @@ export class RelayClient {
     this.framesParsed = counter(m.framesParsed);
     this.reserveMs = counter(m.reserveMs);
     this.metrics = observations(m);
+    this.lastStatus = Date.now();
     if (!this.transport) this.queue.receipt(bytes);
     const now = Date.now();
     if (bytes > (this.rateSamples.at(-1)?.bytes ?? 0)) this.lastProgress = now;
@@ -505,6 +507,8 @@ export class RelayClient {
   stats() {
     const now = Date.now();
     const v2 = this.transport;
+    const longRate = this.connected && this.longSamples.length && now - this.longSamples[0].at >= 30_000
+      ? relayReceiveRate(this.longSamples, now) : undefined;
     const disconnects = v2?.losses ?? this.disconnects;
     return {
       ...this.metrics,
@@ -518,8 +522,8 @@ export class RelayClient {
       connected: this.connected, pendingBytes: this.pendingBytes, disconnects,
       recentlyDropped: disconnects > 0 && now - (v2?.lastLoss ?? this.lastDisconnect) < 30_000,
       mediaSeconds: this.firstMediaAt ? Math.floor((now - this.firstMediaAt) / 1000) : 0,
-      receive30sKbps: this.connected && this.longSamples.length && now - this.longSamples[0].at >= 30_000
-        ? relayReceiveRate(this.longSamples, now)?.kbps : undefined,
+      statusAgeMs: this.lastStatus === undefined ? undefined : now - this.lastStatus,
+      receive30sKbps: longRate?.sustained ? longRate.kbps : undefined,
       progressAgeMs: this.pendingBytes ? now - this.lastProgress : 0,
       receiveKbps: this.connected ? relayReceiveRate(this.rateSamples, now)?.kbps : undefined,
     };

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import { RelayClient, type EncoderDiagnostics } from './relay';
+import { FULL_HD, HD, RelayBitrate, relayStart, type StableRate } from './relay-quality';
 import { startLoopMonitor, streamEvent, streamFailure } from './stream-log';
 
 /**
@@ -22,7 +23,7 @@ import { startLoopMonitor, streamEvent, streamFailure } from './stream-log';
  * restarts — the other keeps streaming.
  *
  * In Direct mode the PC uploads each copy. In Relay mode the remote host does the fan-out.
- * Adapt only during this stream. A blocked destination can't measure link capacity.
+ * Direct backpressure affects only this stream. Relay learns from stable delivery.
  *
  * Only a display opened on this PC itself (localhost) is accepted as the
  * source, so another screen or laptop on the network can't feed the stream.
@@ -106,13 +107,6 @@ const LEVELS: Level[] = [
   { height: 360, videoKbps: 450, audioKbps: 64 },
   { height: 360, videoKbps: 300, audioKbps: 64 },
 ];
-// v2 keeps one picture size so the relay can splice a new encoder
-// generation without tearing down either platform's RTMPS connection.
-const relayLevels = (height: number, rates: number[]): Level[] =>
-  rates.map(videoKbps => ({ height, videoKbps, audioKbps: 128 }));
-const HD = relayLevels(720, [3000, 2000, 1400, 1000, 700]);
-const FULL_HD = relayLevels(1080, [4500, 3000, 2000, 1400, 1000, 700]);
-
 // Keep synthetic tests and live broadcasts on the same H.264 settings.
 export function encoderOptions(relay: boolean, fast = false) {
   return relay ? ['-preset', fast ? 'veryfast' : 'medium', '-bf', '2']
@@ -137,21 +131,21 @@ function levelForBudget(level: number, budgetKbps: number) {
   return level;
 }
 const UPLOAD_SHARE = 0.8;
-/** Use only an explicit upload measurement here. Leave 20% for fluctuations
- * and other traffic, dividing the remaining capacity across actual targets. */
+/** Direct splits the saved upload budget. Relay learns independently from confirmed video. */
 export function planStreamStart(quality: StreamQuality, uploadMbps: number, copies: number,
-  relayMeasurements?: readonly { height?: number; videoKbps: number; encodedKbps?: number }[], enhanced = false) {
+  relayMeasurements?: readonly { height?: number; videoKbps: number; encodedKbps?: number }[], enhanced = false, saved?: StableRate) {
   const budget = uploadMbps > 0 ? uploadMbps * 1000 * UPLOAD_SHARE : Infinity;
   const cost = (l: Level) => Math.max(levelKbps(l), ...(relayMeasurements ?? [])
     .filter(r => r.videoKbps === l.videoKbps && (r.height === undefined || r.height === l.height))
     .map(r => r.encodedKbps ?? 0));
-  // Pick the picture size once before opening the camera. Switching sizes
-  // mid-broadcast would reconnect the platform outputs.
-  const fullHD = enhanced && quality === '1080p' && uploadMbps > 0 && cost(FULL_HD[0]) <= budget;
-  const levels = enhanced ? (fullHD ? FULL_HD : HD) : LEVELS;
-  const initial = enhanced ? (uploadMbps ? 0 : 2) :
-    relayMeasurements && !uploadMbps && quality === '720p' ? 3 : TOP_LEVEL[quality];
-  let level = initial;
+  if (enhanced) {
+    const levels = quality === '1080p' ? FULL_HD : HD;
+    const level = relayStart(levels[0].height, saved);
+    const { height, videoKbps } = levels[level];
+    return { level, copies, height, videoKbps, totalKbps: cost(levels[level]) * copies, overBudget: false };
+  }
+  const levels = LEVELS;
+  let level = relayMeasurements && !uploadMbps && quality === '720p' ? 3 : TOP_LEVEL[quality];
   while (level < levels.length - 1 && cost(levels[level]) * copies > budget) level++;
   const { height, videoKbps } = levels[level];
   const totalKbps = cost(levels[level]) * copies;
@@ -390,10 +384,12 @@ export class Streamer {
   private levels = LEVELS;
   private fastPreset = false;
   private pressureSamples = 0;
-  private initialLevel = 0;
-  private goodSince?: number;
-  private slowNotice = false;
-  private changedAt = 0;
+  private adaptive?: RelayBitrate;
+
+  stableRelayRate() {
+    return this.on ? this.adaptive?.stable : undefined;
+  }
+
   private relayBehind = 0;
   private relayBehindSince?: number;
   /** Best quality step for this stream (the chosen quality) and the one in use. */
@@ -473,10 +469,8 @@ export class Streamer {
     this.pressureSamples = 0;
     this.levels = relay?.lanes ? (plan.height === 1080 ? FULL_HD : HD) : LEVELS;
     this.topLevel = relay?.lanes ? 0 : TOP_LEVEL[quality];
-    this.initialLevel = this.level = plan.level;
-    this.goodSince = undefined;
-    this.slowNotice = false;
-    this.changedAt = 0;
+    this.level = plan.level;
+    this.adaptive = relay?.lanes ? new RelayBitrate(this.levels) : undefined;
     this.floorWarned = false;
     this.newRecordingWanted = undefined;
     this.sourceError = undefined;
@@ -822,39 +816,25 @@ export class Streamer {
   }
 
   private adaptV2(now: number, stats: ReturnType<RelayClient['stats']>) {
-    const previous = this.relayBehind;
     this.relayBehind = stats.queueAgeMs / 1000;
-    // tooSlow is latched for a minute. Treat each warning as a single
-    // signal, then use only continued queue growth for further reductions.
-    const warning = stats.tooSlow && !this.slowNotice;
-    const growing = this.relayBehind >= 2 && this.relayBehind > previous;
-    if (!growing) this.relayBehindSince = undefined;
-    else this.relayBehindSince ??= now;
-    const steady = stats.connected && !stats.tooSlow && !stats.recentlyDropped &&
-      this.relayBehind < 1 && (stats.reserveMs ?? 0) >= 18_000 && (stats.pace ?? 0) >= 0.98;
-    if (steady) this.goodSince ??= now;
-    else this.goodSince = undefined;
-    if (this.newRecordingWanted || !stats.connected || !stats.lanes || now - this.changedAt < 10_000) return;
-    this.slowNotice = stats.tooSlow;
-    const lower = warning || (this.relayBehind >= 5 && now - (this.relayBehindSince ?? now) >= 6000);
-    const raise = this.goodSince !== undefined && now - this.goodSince >= 180_000;
-    if (lower && this.level === this.levels.length - 1) {
-      if (!this.floorWarned) streamEvent('quality.floor', { relay: true, behindSeconds: this.relayBehind });
-      this.floorWarned = true;
+    if (this.newRecordingWanted) return;
+    const change = this.adaptive?.observe(now, this.level, stats);
+    if (!change) return;
+    const details = {
+      protocol: 2, behindSeconds: this.relayBehind, reserveMs: stats.reserveMs, reason: change.reason,
+      confirmedKbps: stats.receive30sKbps, previousKbps: this.levels[this.level].videoKbps,
+    };
+    if (change.reason === 'floor') {
+      streamEvent('quality.floor', details);
       return;
     }
-    if (!lower && (!raise || this.level <= this.initialLevel)) return;
     this.sample();
-    this.level += lower ? 1 : -1;
-    this.goodSince = this.relayBehindSince = undefined;
-    this.changedAt = now;
-    this.floorWarned = false;
-    this.newRecordingWanted = lower ? 'reducing relay bitrate' : 'restoring relay bitrate';
+    const lower = change.level > this.level;
+    this.level = change.level;
     const { height, videoKbps: targetKbps } = this.levels[this.level];
-    streamEvent(lower ? 'quality.reduced' : 'quality.restored', {
-      protocol: 2, height, targetKbps, behindSeconds: this.relayBehind, tooSlow: stats.tooSlow,
-    });
-    this.log(this.newRecordingWanted + ' to ' + height + 'p at ' + targetKbps + ' kbps');
+    this.newRecordingWanted = lower ? 'reducing relay bitrate' : 'raising relay bitrate';
+    streamEvent(lower ? 'quality.reduced' : 'quality.restored', { ...details, height, targetKbps });
+    this.log(`${this.newRecordingWanted} to ${height}p at ${targetKbps} kbps (${change.reason})`);
   }
 
   /** Check for blocked pushers and sustained backpressure every two seconds. */

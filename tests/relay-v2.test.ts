@@ -56,14 +56,15 @@ async function fixture(t: TestContext, lanes: 0 | 1 | 8, legacy = false) {
   return { client, messages, pieces, controls, send, ack };
 }
 
-test('v2 framing and safe 720p start under a limited or unknown budget', () => {
+test('v2 framing and automatic start independent of the Direct speed setting', () => {
   const data = frame({ seq: 1000, generation: 3, at: 65536, sentAt: 0, data: Buffer.from([0x47]) });
   assert.equal(data.toString('hex'), '02010003000003e80001000047');
-  for (const [speed, rate] of [[0, 1400], [0.25, 700], [1.6, 1000], [2.2, 1400], [3, 2000], [5, 3000]]) {
+  for (const speed of [0, 0.25, 2.11, 4.39, 10]) {
     const plan = planStreamStart('1080p', speed, 1, [], true);
-    assert.equal(plan.height, 720);
-    assert.equal(plan.videoKbps, rate);
-    assert.equal(plan.overBudget, speed === 0.25);
+    assert.equal(plan.height, 1080);
+    assert.equal(plan.videoKbps, 1800);
+    assert.equal(plan.totalKbps, 2082);
+    assert.equal(planStreamStart('720p', speed, 1, [], true).videoKbps, 1400);
   }
   assert.equal(planStreamStart('1080p', 0, 1).height, 1080);
 });
@@ -89,14 +90,14 @@ test('a v1-only relay cannot start a broadcast or a test', async t => {
   }
 });
 
-test('1080p requires explicit selection and a measured single-upload budget with headroom', () => {
-  assert.equal(planStreamStart('720p', 10, 1, [], true).height, 720);
-  const full = planStreamStart('1080p', 6.25, 1, [], true);
-  assert.equal(full.height, 1080);
-  assert.equal(full.videoKbps, 4500);
-  assert.equal(full.totalKbps, 4998);
-  assert.equal(planStreamStart('1080p', 6.24, 1, [], true).height, 720);
-  assert.equal(planStreamStart('1080p', 6.25, 1, [{videoKbps: 4500, encodedKbps: 5100}], true).height, 720);
+test('live history is scoped to resolution, expires and cannot change Direct', () => {
+  const saved = { height: 1080, videoKbps: 2200, at: Date.now() };
+  const start = (row: typeof saved) => planStreamStart('1080p', 0, 1, [], true, row).videoKbps;
+  assert.equal(start(saved), 2200);
+  assert.equal(start({ ...saved, height: 720 }), 1800);
+  assert.equal(start({ ...saved, videoKbps: 4500 }), 3000);
+  assert.equal(start({ ...saved, videoKbps: 9999 }), 1800);
+  assert.equal(start({ ...saved, at: saved.at - 7 * 86400_000 }), 1800);
   assert.equal(planStreamStart('1080p', 6.25, 2).height, 720);
 });
 
@@ -114,8 +115,9 @@ test('lower bitrate 1080p tests keep their size and cannot change 720p broadcast
   for (const [kbps, height] of [[1800, 720], [4500, 720], [1400, 1080], [3000, 1440]]) {
     assert.throws(() => testHeight(kbps, height), /supported test/);
   }
-  const plan = planStreamStart('720p', 4.3, 1, [{ height: 1080, videoKbps: 3000, encodedKbps: 3600 }], true);
-  assert.equal(plan.videoKbps, 3000);
+  const plan = planStreamStart('720p', 4.3, 1, [{ height: 1080, videoKbps: 3000, encodedKbps: 3600 }], true,
+    { height: 720, videoKbps: 3000, at: Date.now() });
+  assert.equal(plan.totalKbps, 3378);
 });
 
 test('relay presets keep B frames and two-second keyframes, Direct keeps its existing tuning', () => {

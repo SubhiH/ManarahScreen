@@ -781,13 +781,10 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
 
       <CollapsibleCard
         title="Quality"
-        summary={st?.nextStart?.copies ? `${st.nextStart.height}p · ${st.nextStart.videoKbps} kbps` : quality}
+        summary={relay ? `${quality} · Automatic bitrate` : st?.nextStart?.copies ? `${st.nextStart.height}p · ${st.nextStart.videoKbps} kbps` : quality}
       >
-        <Field
-          label="Maximum resolution"
-          hint={relay ? '720p is recommended. For 1080p, test the relay first and save a sustained upload of at least 6.25 Mbps.' :
-            'Direct needs about 3.5 Mbps per platform for 720p or 5 Mbps for 1080p at full quality.'}
-        >
+        <fieldset className="flex flex-col gap-1.5">
+          <legend className="mb-1.5 text-sm font-medium text-theme-text-dim">{relay ? 'Relay resolution' : 'Maximum resolution'}</legend>
           <div className="flex gap-2">
             {(['720p', '1080p'] as const).map((q) => (
               <button
@@ -806,18 +803,21 @@ function StreamTab({ s, save }: { s: SettingsState; save: SaveFn }) {
               </button>
             ))}
           </div>
-        </Field>
-        {relay && quality === '1080p' && st?.nextStart?.height === 720 && (
-          <span className="text-sm text-amber-400">The next stream will use 720p until the saved upload speed supports 1080p.</span>
+          <span className="text-xs text-theme-text-dim/70">{relay
+            ? 'The next broadcast keeps this resolution while the bitrate adjusts to the connection.'
+            : 'Direct needs about 3.5 Mbps per platform for 720p or 5 Mbps for 1080p at full quality.'}</span>
+        </fieldset>
+        {relay ? (
+          <StatusRow label="Bitrate" tone="ok" text="Automatic">
+            <span>ManarahScreen watches the relay buffer and upload queue. It lowers the bitrate when delivery falls behind and tries a higher rate after sustained recovery.</span>
+          </StatusRow>
+        ) : (
+          <details>
+            <summary className="mb-2 cursor-pointer text-sm">Upload speed · {s.streamUploadMbps ? `${s.streamUploadMbps} Mbps` : 'Unspecified'}</summary>
+            <UploadSpeed key={s.streamUploadMbps} saved={s.streamUploadMbps} />
+          </details>
         )}
-        <details open={relay && quality === '1080p' && st?.nextStart?.height === 720}>
-          <summary className="mb-2 cursor-pointer text-sm">Upload speed · {s.streamUploadMbps ? `${s.streamUploadMbps} Mbps` : 'Unspecified'}</summary>
-          <UploadSpeed key={s.streamUploadMbps} saved={s.streamUploadMbps} />
-        </details>
-        <StartEstimate plan={st?.nextStart} />
-        {s.streamMode === 'relay' && st?.uploadTests?.recent?.[0]?.phase === 'fail' && (
-          <span className="text-sm text-amber-400">The last video upload test failed. Retest at the planned bitrate before going live.</span>
-        )}
+        <StartEstimate plan={st?.nextStart} automatic={relay} />
       </CollapsibleCard>
     </>
   );
@@ -844,7 +844,7 @@ function RelayVideoCheck({ tests, locked }: { tests: NonNullable<StreamStatus['u
     <section className="flex flex-col gap-2 border-t border-theme-border pt-3 text-sm">
       <strong>Relay video test</strong>
       <p className="text-theme-text-dim">
-        Uses a test pattern without going live or changing broadcast settings. Disconnect remote desktop during the countdown.
+        Optional fixed-rate test. Uses a test pattern without going live or changing automatic bitrate settings. Disconnect remote desktop during the countdown.
       </p>
       <div className="flex flex-wrap items-center gap-2">
         <select className={videoTestSelectCls} aria-label="Test video quality" value={profile}
@@ -953,7 +953,8 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
   }
   return (
     <CollapsibleCard title="Upload route" summary={s.streamMode === 'relay' ? 'Relay' : 'Direct'}>
-      <Field label="Send video from this PC" hint="Applies to manual, website and scheduled streams. Stop streaming before changing routes.">
+      <fieldset className="flex flex-col gap-1.5">
+        <legend className="mb-1.5 text-sm font-medium text-theme-text-dim">Send video from this PC</legend>
         <div className="flex gap-2">
           {(['direct', 'relay'] as const).map(mode => (
             <button
@@ -968,7 +969,8 @@ function StreamRoute({ s, st }: { s: SettingsState; st?: StreamStatus }) {
             </button>
           ))}
         </div>
-      </Field>
+        <span className="text-xs text-theme-text-dim/70">Applies to manual, website and scheduled streams. Stop streaming before changing routes.</span>
+      </fieldset>
       <p className="text-sm text-theme-text-dim">
         {s.streamMode === 'relay'
           ? 'One upload to MIC for both platforms. Allow 20 seconds for buffering before playback starts.'
@@ -1043,7 +1045,7 @@ function UploadSpeed({ saved }: { saved: number }) {
     <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); update.mutate(); }}>
       <Field
         label="Measured upload speed (Mbps)"
-        hint="Use sustained upload speed to the selected service. The next stream budgets 80% across uploads. With no measurement, Relay starts at 720p and 1400 kbps. Direct starts at full quality."
+        hint="Direct budgets 80% of this speed across uploads. Leave blank to start at full quality."
       >
         <input
           className={cn(inputCls, 'max-w-48')}
@@ -1064,12 +1066,12 @@ function UploadSpeed({ saved }: { saved: number }) {
   );
 }
 
-function StartEstimate({ plan }: { plan: StreamStatus['nextStart'] }) {
+function StartEstimate({ plan, automatic }: { plan: StreamStatus['nextStart']; automatic: boolean }) {
   if (!plan?.copies) return null;
   const perCopy = plan.copies === 1 ? 'video' : 'video per platform';
   return (
     <StatusRow
-      label="Next stream"
+      label={automatic ? "Starting rate" : "Next stream"}
       tone={plan.overBudget ? 'bad' : 'off'}
       text={`${plan.height}p · ${plan.videoKbps} kbps ${perCopy} · about ${fmtMbps(plan.totalKbps)} total upload`}
     >
@@ -1276,7 +1278,7 @@ function ReadyChecks({ s, st }: { s: SettingsState; st: StreamStatus }) {
         )}
       </div>
       <StatusRow label="Upload route" tone="off" text={s.streamMode === 'relay' ? 'Relay' : 'Direct'} />
-      <StartEstimate plan={st.nextStart} />
+      <StartEstimate plan={st.nextStart} automatic={s.streamMode === 'relay'} />
       {(yt.connected || fb.connected) && (
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className={btnSecondary} disabled={pending} onClick={checkConnections}>
@@ -1455,6 +1457,7 @@ function UploadCheck({ st }: { st: StreamStatus }) {
   if (!live.length) {
     return <StatusRow tone="wait" label="Upload" text={`Encoder target · ${what}`} />;
   }
+  if (st.relay?.protocol === 2) return <StatusRow tone="ok" label="Upload" text={`Automatic · ${what}`} />;
   if (q.reduced) {
     return (
       <StatusRow

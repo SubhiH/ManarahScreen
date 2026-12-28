@@ -11,6 +11,7 @@ import {
 } from './facebook';
 import { type DestinationId, planStreamStart, Streamer, StreamStatus } from './stream';
 import { RelayClient, RelayError } from './relay';
+import type { StableRate } from './relay-quality';
 import { testHeight, VideoTest, type VideoReport } from './relay-test';
 import { currentRelay, requireRelay } from './relay-settings';
 import { streamCode, streamEvent, streamFailure, streamLogProblem } from './stream-log';
@@ -152,6 +153,10 @@ export type StreamOverview = StreamStatus & {
   schedule: ReturnType<typeof streamScheduleInfo> & { note?: string };
 };
 
+function rateKey(origin: string, height: number) {
+  return `stream:relay-rate:${origin}:${height}`;
+}
+
 function streamTargets(s: SettingsShape) {
   const fb = facebookStatus();
   const yt = youtubeStatus();
@@ -163,8 +168,9 @@ function streamTargets(s: SettingsShape) {
   const relay = s.streamMode === 'relay' && currentRelay();
   const measurements = relay ? videoResults(relay.origin).filter(r => r.phase === 'pass') : undefined;
   const quality = s.streamMode === 'relay' ? s.streamRelayQuality : s.streamQuality;
+  const saved = relay ? cacheRead<StableRate>(rateKey(relay.origin, quality === '1080p' ? 1080 : 720))?.value : undefined;
   const plan = planStreamStart(quality, s.streamUploadMbps,
-    s.streamMode === 'relay' ? Math.min(copies, 1) : copies, measurements, s.streamMode === 'relay');
+    s.streamMode === 'relay' ? Math.min(copies, 1) : copies, measurements, s.streamMode === 'relay', saved);
   return { fb, yt, facebookApi, facebookKey, youtubeApi, youtubeKey, quality, plan };
 }
 
@@ -196,7 +202,8 @@ export async function goLive(from: 'admin' | 'schedule' | 'resume' | 'website') 
     from,
     mode: s.streamMode,
     quality,
-    uploadMbps: s.streamUploadMbps || undefined,
+    uploadMbps: relay ? undefined : s.streamUploadMbps || undefined,
+    automaticBitrate: !!relay,
     plan,
     youtube: youtubeApi ? 'account' : youtubeKey ? 'key' : s.streamYoutubeEnabled ? 'unavailable' : 'off',
     facebook: facebookApi ? 'page' : facebookKey ? 'key' : s.streamFacebookEnabled ? 'unavailable' : 'off',
@@ -315,6 +322,8 @@ function facebookDescription(title: string, subtitle: string): string {
 export function stopStream(from: 'admin' | 'schedule' | 'website') {
   generation++;
   const wasOn = streamer.isOn();
+  const stable = streamer.stableRelayRate();
+  const origin = stable && currentRelay()?.origin;
   const drain = streamer.stop();
   saveSettings({ streamOn: false });
   if (drain) {
@@ -322,6 +331,14 @@ export function stopStream(from: 'admin' | 'schedule' | 'website') {
     void drain.then(() => {
       endBroadcast();
       draining = false;
+      if (stable && origin && streamer.drainResult()?.result === 'drained') {
+        try {
+          cacheWrite(rateKey(origin, stable.height), stable);
+          streamEvent('quality.saved', { height: stable.height, videoKbps: stable.videoKbps });
+        } catch {
+          streamEvent('quality.save_failed');
+        }
+      }
     });
   } else if (!draining) endBroadcast();
   if (wasOn) streamEvent('stream.stop', { from });
