@@ -9,8 +9,7 @@ export type PrayerPanel = {
   friday: string[];
 };
 
-// Fit the complete 16:9 stage into the usual slide area. Both picture-in-picture
-// layers move together so the small picture never covers a prayer time.
+// Fit the main view into the slide area. A custom inset can move beyond it.
 export function stageBox(panel: PrayerPanel) {
   const { layout, percent, friday } = panel;
   const limit = layout === 'flyer-board' ? 40 : layout === 'sidebar-right' ? 50 : 55;
@@ -26,9 +25,8 @@ export function stageBox(panel: PrayerPanel) {
   }
 }
 
-// The monitor uses its regular React panels. For the worker and Admin preview,
-// draw a compact version from the same schedule, without capturing the desktop.
-export function drawPrayerPanel(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, panel: PrayerPanel) {
+// Illustrative timetable for the Admin monitor preview only.
+export function drawPrayerPanel(ctx: CanvasRenderingContext2D, panel: PrayerPanel) {
   const { layout, rows, clock, date, friday } = panel;
   const { size } = stageBox(panel);
   const w = 1920, h = 1080;

@@ -1,19 +1,37 @@
-import { layers, type PresentationView } from '@/lib/presentation';
+import { useRef, type ReactNode } from 'react';
+import { layers, type VideoLayout, type InsetPoint } from '@/lib/presentation';
 import LiveStream from './LiveStream';
+import MovableInset from './MovableInset';
 
-export default function PresentationStage({ view, cameraLabel, sample = false }: {
-  view: PresentationView; cameraLabel?: string; sample?: boolean;
+export default function PresentationStage({ view, cameraLabel, sample = false, position, frame, children }: {
+  view: VideoLayout; cameraLabel?: string; sample?: boolean;
+  position?: InsetPoint | null;
+  frame?: { x: number; y: number; size: number };
+  children?: ReactNode;
 }) {
+  const stage = useRef<HTMLDivElement>(null);
+  const parts = layers(view);
+  const movable = view.layout === 'inset' && position !== undefined;
+  const picture = (source: 'slides' | 'camera') => sample ? <Sample source={source} /> : source === 'slides'
+    ? <img className="h-full w-full object-contain" src={view.url} alt="Presentation slide" />
+    : <LiveStream cameraLabel={cameraLabel} />;
   return (
     <div className="relative aspect-video w-full overflow-hidden bg-black">
-      {layers(view).map(({ source, x, y, w, h }) => (
-        <div key={source} className="absolute overflow-hidden bg-black"
-          style={{ left: x * 100 + '%', top: y * 100 + '%', width: w * 100 + '%', height: h * 100 + '%' }}>
-          {sample ? <Sample source={source} /> : source === 'slides'
-            ? <img className="h-full w-full object-contain" src={view.url} alt="Presentation slide" />
-            : <LiveStream cameraLabel={cameraLabel} />}
-        </div>
-      ))}
+      {children}
+      <div ref={stage} className="absolute aspect-video" style={{
+        left: (frame?.x ?? 0) * 100 + '%', top: (frame?.y ?? 0) * 100 + '%', width: (frame?.size ?? 1) * 100 + '%',
+      }}>
+        {parts.map(({ source, x, y, w, h }, i) => movable && i === 1 ? null : (
+          <div key={source} className="absolute overflow-hidden bg-black"
+            style={{ left: x * 100 + '%', top: y * 100 + '%', width: w * 100 + '%', height: h * 100 + '%' }}>
+            {picture(source)}
+          </div>
+        ))}
+      </div>
+      {movable && <MovableInset key={frame && [frame.x, frame.y].join(',')}
+        stage={stage} position={position} layer={parts[1]} sample={sample}>
+        {picture(parts[1].source)}
+      </MovableInset>}
     </div>
   );
 }

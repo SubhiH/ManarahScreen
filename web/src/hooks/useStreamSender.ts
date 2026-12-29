@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { onlineView, type PresentationView } from '@/lib/presentation';
+import { onlineView, type PresentationView, type VideoLayout } from '@/lib/presentation';
 import { loadOverlayLogo, renderOverlayBitmap, type OverlayLogo } from '@/lib/streamOverlay';
 import type { StreamOverlay } from '@/lib/types';
 import type { PreviewFrame } from '@/workers/streamPreview';
@@ -55,7 +55,7 @@ const MIME_CANDIDATES = [
  */
 export function useStreamSender(enabled: boolean, cameraLabel: string, presentation: PresentationView | null = null) {
   // Slide changes must never reopen the camera or restart a healthy recorder.
-  const view = useRef<PresentationView | null>(null);
+  const view = useRef<VideoLayout | null>(null);
   const update = useRef<(() => void) | null>(null);
   useEffect(() => {
     view.current = onlineView(presentation);
@@ -515,7 +515,7 @@ type Compositor = {
   /** When the last new camera frame went through. */
   lastFrameAt: () => number;
   fps: () => number | undefined;
-  setPresentation: (view: PresentationView | null) => void;
+  setPresentation: (view: VideoLayout | null) => void;
   setOverlay: (o: StreamOverlay | null) => void;
   dispose: () => void;
 };
@@ -567,7 +567,7 @@ function startPictures(camera: MediaStreamTrack, info: () => Omit<PreviewFrame, 
 }
 
 /** Null when this browser can't do it; the stream then goes out without overlay. */
-function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => void, view: PresentationView | null): Compositor | null {
+function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => void, view: VideoLayout | null): Compositor | null {
   const w = window as unknown as { MediaStreamTrackProcessor?: TrackProcessor; MediaStreamTrackGenerator?: TrackGenerator };
   if (!w.MediaStreamTrackProcessor || !w.MediaStreamTrackGenerator || typeof OffscreenCanvas === 'undefined') {
     return null;
@@ -578,7 +578,7 @@ function startCompositor(camera: MediaStreamTrack, onFail: (message: string) => 
   let processor: { readable: ReadableStream<VideoFrame> } | null = new w.MediaStreamTrackProcessor({ track: camera });
   const generator = new w.MediaStreamTrackGenerator({ kind: 'video' });
   const worker = new Worker(new URL('../workers/streamCompositor.ts', import.meta.url), { type: 'module' });
-  const setPresentation = (view: PresentationView | null) => worker.postMessage({ type: 'presentation', view });
+  const setPresentation = (view: VideoLayout | null) => worker.postMessage({ type: 'presentation', view });
   if (view) setPresentation(view);
   worker.postMessage({ type: 'start', readable: processor.readable, writable: generator.writable }, [
     processor.readable as unknown as Transferable,

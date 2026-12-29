@@ -51,6 +51,7 @@ export type PublicSettings = {
   presentationMain: 'slides' | 'camera';
   presentationCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
   presentationScale: number;
+  presentationInset: { x: number; y: number } | null;
   presentationOnline: 'camera' | 'slides' | 'monitor';
   liveMode: boolean;
   /** Who switched liveMode last: the button, the weekly schedule, or the smart switch. */

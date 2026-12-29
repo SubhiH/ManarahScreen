@@ -9,11 +9,10 @@
  * page draws the overlay at the camera's resolution.
  */
 
-import { drawPrayerPanel, stageBox } from '../lib/presentationPrayers';
-import { layers, type PresentationView, type Layer } from '../lib/presentation';
+import { layers, type VideoLayout, type Layer } from '../lib/presentation';
 
 type InMessage =
-  | { type: 'presentation'; view: PresentationView | null }
+  | { type: 'presentation'; view: VideoLayout | null }
   | { type: 'start'; readable: ReadableStream<VideoFrame>; writable: WritableStream<VideoFrame> }
   | { type: 'overlay'; bitmap: ImageBitmap | null };
 
@@ -29,24 +28,12 @@ const scope = self as unknown as {
 };
 
 let layout: Layer[] | null = null;
-let prayerBackground: OffscreenCanvas | null = null;
 let slide: ImageBitmap | null = null;
 let loading: AbortController | undefined;
 let slideUrl: string | undefined;
 
-function setPresentation(view: PresentationView | null) {
+function setPresentation(view: VideoLayout | null) {
   layout = view ? layers(view) : null;
-  if (view?.prayers && layout) {
-    const box = stageBox(view.prayers);
-    layout = layout.map(l => ({
-      source: l.source, x: box.x + l.x * box.size, y: box.y + l.y * box.size,
-      w: l.w * box.size, h: l.h * box.size,
-    }));
-    // Render text on a schedule or layout change, never on each video frame.
-    prayerBackground ??= new OffscreenCanvas(1920, 1080);
-    const context = prayerBackground.getContext('2d', { alpha: false });
-    if (context) drawPrayerPanel(context, view.prayers);
-  } else prayerBackground = null;
   const url = layout?.some(layer => layer.source === 'slides') ? view?.url : undefined;
   if (url === slideUrl) return;
   loading?.abort();
@@ -134,8 +121,7 @@ function composite(frame: VideoFrame, out: TransformStreamDefaultController<Vide
     throw new Error('Video compositing unavailable');
   }
   if (layout) {
-    if (prayerBackground) ctx.drawImage(prayerBackground, 0, 0, w, h);
-    else ctx.fillRect(0, 0, w, h);
+    ctx.fillRect(0, 0, w, h);
     for (const layer of layout) paint(ctx, layer, frame);
   } else {
     ctx.drawImage(frame, 0, 0, w, h);

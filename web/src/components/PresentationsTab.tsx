@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMuseSettingsRefresh } from '@/hooks/useMuseSettingsRefresh';
 import { useQuery, useMutation } from '@tanstack/react-query';
 import { Monitor, Radio } from 'lucide-react';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
-import { onlineView, type PresentationView } from '@/lib/presentation';
+import { onlineView, type PresentationView, type VideoLayout } from '@/lib/presentation';
 import { drawPrayerPanel, stageBox, type PrayerPanel } from '@/lib/presentationPrayers';
 import PresentationStage from './PresentationStage';
 
@@ -32,22 +32,17 @@ function Choices<T extends string>({ label, value, options, select }: {
   );
 }
 
-function LayoutSample({ view }: { view: PresentationView }) {
+function LayoutSample({ view, s }: { view: PresentationView; s: Settings }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const prayers = view.prayers;
+  const prayers = useMemo(() => s.presentationShowPrayerTimes ? samplePrayers(s) : undefined, [s]);
   useEffect(() => {
     const ctx = canvas.current?.getContext('2d');
     if (ctx && prayers) drawPrayerPanel(ctx, prayers);
   }, [prayers]);
-  if (!prayers) return <PresentationStage view={view} sample />;
-  const { x, y, size } = stageBox(prayers);
   return (
-    <div className="relative aspect-video">
-      <canvas aria-label="Sample prayer times" width={1920} height={1080} className="h-full w-full" ref={canvas} />
-      <div className="absolute" style={{ left: x * 100 + '%', top: y * 100 + '%', width: size * 100 + '%' }}>
-        <PresentationStage view={view} sample />
-      </div>
-    </div>
+    <PresentationStage view={view} sample position={s.presentationInset ?? null} frame={prayers && stageBox(prayers)}>
+      {prayers && <canvas aria-label="Sample prayer times" width={1920} height={1080} className="h-full w-full" ref={canvas} />}
+    </PresentationStage>
   );
 }
 
@@ -88,10 +83,8 @@ export default function PresentationsTab({ s, save }: {
   const view: PresentationView = {
     url: '', main: s.presentationMain, corner: s.presentationCorner, scale,
     layout: s.presentationLayout, online: s.presentationOnline,
-    showPrayerTimes: s.presentationShowPrayerTimes,
-    prayers: s.presentationShowPrayerTimes ? samplePrayers(s) : undefined,
   };
-  const online = onlineView(view) ?? { ...view, main: 'camera', layout: 'full', prayers: undefined };
+  const online: VideoLayout = onlineView(view) ?? { ...view, main: 'camera', layout: 'full' };
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       <section className={panel}>
@@ -148,7 +141,12 @@ export default function PresentationsTab({ s, save }: {
       <div className="grid items-start gap-5 lg:grid-cols-2">
         <section className={panel}>
           <h3 className="flex items-center gap-2 font-semibold text-theme-accent"><Monitor size={19} /> On the monitor</h3>
-          <LayoutSample view={view} />
+          <LayoutSample view={view} s={s} />
+          {view.layout === 'inset' && <div className={hint}>
+            Drag the small picture here or on the display, even over the prayer times. Use arrow keys for small steps or Shift + arrows for larger ones. Home restores the corner.
+            {s.presentationInset && <button className="mt-1 block font-medium text-theme-accent"
+              onClick={() => save({ presentationInset: null })}>Reset position</button>}
+          </div>}
           <button role="switch" aria-checked={s.presentationShowPrayerTimes}
             aria-label="Show prayer times" className="flex w-full items-center justify-between gap-4 text-left"
             onClick={() => save({ presentationShowPrayerTimes: !s.presentationShowPrayerTimes })}>
@@ -167,8 +165,8 @@ export default function PresentationsTab({ s, save }: {
             options={[['inset', 'Picture in picture'], ['split', 'Side by side'], ['full', s.presentationShowPrayerTimes ? 'Main view only' : 'Full screen']]} />
           <Choices label="Main view" value={view.main} select={presentationMain => save({ presentationMain })}
             options={[['slides', 'Presentation'], ['camera', 'Camera']]} />
-          {view.layout === 'inset' && <Choices label="Inset position" value={view.corner}
-            select={presentationCorner => save({ presentationCorner })}
+          {view.layout === 'inset' && <Choices label="Corner preset" value={view.corner}
+            select={presentationCorner => save({ presentationCorner, presentationInset: null })}
             options={[['bottom-left', '↙ Bottom left'], ['bottom-right', '↘ Bottom right'], ['top-left', '↖ Top left'], ['top-right', '↗ Top right']]} />}
           {view.layout !== 'full' && <label className="block text-sm font-medium">
             {view.main === 'slides' ? 'Camera' : 'Presentation'} width <span className="float-right">{scale}%</span>
@@ -179,12 +177,12 @@ export default function PresentationsTab({ s, save }: {
         </section>
         <section className={panel}>
           <h3 className="flex items-center gap-2 font-semibold text-theme-accent"><Radio size={19} /> Online during a broadcast</h3>
-          <LayoutSample view={online} />
+          <PresentationStage view={online} sample />
           <Choices label="What viewers see" value={view.online} select={presentationOnline => save({ presentationOnline })}
             options={[['camera', 'Camera only'], ['slides', 'Presentation only'], ['monitor', 'Match monitor']]} />
-          {s.presentationShowPrayerTimes && <p className={hint}>Only Match monitor includes prayer times. Viewers see a compact timetable in the same position.</p>}
+          <p className={hint}>Prayer times stay on the monitor. Match monitor uses the selected layout, corner and size. Dragging the small picture only moves it on the monitor.</p>
           <p className={hint}>Starting a presentation never starts a broadcast. During a stream, this choice takes effect immediately and keeps the stream audio. Ending the talk returns viewers to the regular camera feed.</p>
-          <p className={hint}>Both previews use sample images. Changes save automatically.</p>
+          <p className={hint}>Previews use sample images and prayer times. Check the actual prayer rows on the display. Changes save automatically.</p>
         </section>
       </div>
     </div>

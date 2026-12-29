@@ -123,6 +123,7 @@ export type SettingsShape = {
   presentationMain: 'slides' | 'camera';
   presentationCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
   presentationScale: number;
+  presentationInset: { x: number; y: number } | null;
   presentationOnline: 'camera' | 'slides' | 'monitor';
   liveMode: boolean;                // when true, slide area shows live camera feed
   liveModeSource: 'manual' | 'schedule' | 'smart'; // who set liveMode last
@@ -226,6 +227,7 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   presentationMain: 'slides',
   presentationCorner: 'bottom-right',
   presentationScale: 25,
+  presentationInset: null,
   presentationOnline: 'camera',
   streamMode: 'direct',
   streamRelayQuality: '720p',

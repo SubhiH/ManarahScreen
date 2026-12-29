@@ -72,24 +72,7 @@ export default function Display() {
   );
 
   const currentKey = findCurrentPrayer(rows, tz, now);
-  const matching = presentation?.showPrayerTimes && presentation.online === 'monitor';
-  const clock = matching ? now.toFormat('h:mm a') : '';
-  const date = matching ? now.toFormat('ccc, LLL d, yyyy') : '';
-  const broadcast = useMemo(() => {
-    const settings = settingsQ.data;
-    if (!settings || !presentation || !matching) return presentation;
-    return {
-      ...presentation,
-      prayers: {
-        layout: settings.layout, percent: settings.sidebarPercent, clock, date,
-        rows: rows.filter(r => settings.layout === 'flyer-board' || settings.showSunrise || r.key !== 'sunrise')
-          .map(r => ({ label: r.label, sunrise: r.key === 'sunrise', adhan: fmtTimeShort(r.adhan),
-            iqamah: r.key === 'sunrise' ? '' : fmtTimeShort(r.iqamah), current: r.key === currentKey })),
-        friday: [jumuah.j1, jumuah.j2, jumuah.j3].slice(0, settings.jumuahCount).map(fmtTimeShort),
-      },
-    };
-  }, [settingsQ.data, presentation, matching, clock, date, rows, currentKey, jumuah]);
-  useStreamSender(!!settingsQ.data && !preview, settingsQ.data?.liveCameraLabel ?? '', broadcast);
+  useStreamSender(!!settingsQ.data && !preview, settingsQ.data?.liveCameraLabel ?? '', presentation);
 
   // All hooks must run before any early return.
   const testStartRef = useRef<DateTime>(now);
@@ -106,7 +89,7 @@ export default function Display() {
   const presentationArea = presentation && !preview ? (
     <div className="absolute inset-0 grid place-items-center overflow-hidden bg-black">
       <div style={{ width: 'min(100cqw, 177.77778cqh)' }}>
-        <PresentationStage view={presentation} cameraLabel={s.liveCameraLabel} />
+        <PresentationStage view={presentation} position={presentation.inset ?? null} cameraLabel={s.liveCameraLabel} />
       </div>
     </div>
   ) : undefined;

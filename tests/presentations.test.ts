@@ -12,7 +12,7 @@ import sharp from 'sharp';
 import { Presentations, type Position } from '../server/presentations';
 import { makeDeck } from '../server/presentation-deck';
 import { stageBox, type PrayerPanel } from '../web/src/lib/presentationPrayers';
-import { layers, onlineView, type PresentationView } from '../web/src/lib/presentation';
+import { insetPoint, layers, onlineView, type PresentationView } from '../web/src/lib/presentation';
 
 const view: PresentationView = {
   url: '/slide', layout: 'inset', main: 'slides', corner: 'bottom-left', scale: 25, online: 'camera',
@@ -42,15 +42,21 @@ const panel: PrayerPanel = {
   rows: [{ label: 'Dhuhr', adhan: '12:04 PM', iqamah: '1:30 PM' }], friday: ['1:00 PM'],
 };
 
-test('only Match monitor includes prayer times during a presentation', () => {
-  const show = { ...view, showPrayerTimes: true, prayers: panel };
+test('no broadcast mode receives monitor prayer times or the dragged position', () => {
+  const show = { ...view, showPrayerTimes: true, prayers: panel, inset: { x: .9, y: .3 } };
   assert.equal(onlineView(show), null);
-  assert.equal(onlineView({ ...show, online: 'slides' })?.prayers, undefined);
-  assert.equal(onlineView({ ...show, online: 'monitor' })?.prayers, panel);
-  assert.equal(onlineView({ ...view, online: 'monitor' })?.prayers, undefined);
+  const layout = { url: '/slide', main: 'slides', corner: 'bottom-left', scale: 25 };
+  assert.deepEqual(onlineView({ ...show, online: 'slides' }), { ...layout, layout: 'full' });
+  assert.deepEqual(onlineView({ ...show, online: 'monitor' }), { ...layout, layout: 'inset' });
 });
 
-test('the matching video fits the complete presentation inside the selected display layout', () => {
+test('monitor inset uses the available travel and stays on screen', () => {
+  assert.deepEqual(insetPoint(750, 100, 1000, 500), { x: .75, y: .2 });
+  assert.deepEqual(insetPoint(-5, 800, 1000, 500), { x: 0, y: 1 });
+  assert.deepEqual(insetPoint(5, 20, 0, 0), { x: 0, y: 0 });
+});
+
+test('the monitor preview fits the presentation inside the selected display layout', () => {
   assert.deepEqual(stageBox(panel), { x: 0, y: .15, size: .7 });
   assert.deepEqual(stageBox({ ...panel, layout: 'sidebar-bottom' }), { x: .15, y: 0, size: .7 });
   assert.deepEqual(stageBox({ ...panel, layout: 'flyer-board', percent: 55 }), { x: 0, y: 0, size: .6 });

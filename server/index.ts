@@ -118,7 +118,12 @@ app.get('/api/settings/public', (_req, res) => {
 // Whitelist only visual-layout fields the display lets the user drag/adjust.
 app.put('/api/settings/cosmetic', (req, res) => {
   const patch: Partial<SettingsShape> = {};
-  const { sidebarPercent, liveMode } = req.body ?? {};
+  const { sidebarPercent, liveMode, presentationInset } = req.body ?? {};
+  if (presentationInset !== undefined) {
+    if (!fromThisPc(req)) return void res.sendStatus(403);
+    if (!validInset(presentationInset)) return void res.status(400).json({ error: 'Invalid inset position.' });
+    patch.presentationInset = presentationInset;
+  }
   if (sidebarPercent !== undefined) {
     const n = Number(sidebarPercent);
     if (!Number.isFinite(n) || n < 15 || n > 55) {
@@ -137,6 +142,10 @@ app.put('/api/settings/cosmetic', (req, res) => {
     return;
   }
   saveSettings(patch);
+  if (presentationInset !== undefined) {
+    insetRevision++;
+    sendPresentation();
+  }
   res.json(patch);
 });
 
@@ -199,6 +208,16 @@ function sanitizePlace(raw: unknown): OverlayPlace | null {
   return { x: r(x, 0, 1), y: r(y, 0, 1), scale: r(scale, 0.5, 2) };
 }
 
+// Coordinates are fractions of the distance the inset can move on each axis.
+function validInset(value: unknown): value is SettingsShape['presentationInset'] {
+  if (value === null) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const point = value as Record<string, unknown>;
+  return Object.keys(point).length === 2 && [point.x, point.y].every(n =>
+    typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1);
+}
+
+let insetRevision = 0;
 let presentations: Presentations | undefined;
 let setupProblem: string | undefined;
 const displays = new Set<Response>();
@@ -210,7 +229,7 @@ function sendPresentation(target?: Response) {
     url: '/api/presentation/page/' + a.version + '/' + a.name,
     main: s.presentationMain, corner: s.presentationCorner, scale: s.presentationScale,
     layout: s.presentationLayout, online: s.presentationOnline,
-    showPrayerTimes: s.presentationShowPrayerTimes,
+    showPrayerTimes: s.presentationShowPrayerTimes, inset: s.presentationInset,
   } : null;
   const message = 'data: ' + JSON.stringify(view) + '\n\n';
   if (target) target.write(message);
@@ -254,7 +273,7 @@ app.get('/api/presentation/page/:version/:name', (req, res) => {
 });
 app.get('/api/admin/presentations', requireAdmin, (_req, res) => {
   const status = presentations?.status() ?? { connected: false, error: setupProblem, talks: [] };
-  res.json({ ...status, controlsRevision: websiteControlsRevision() });
+  res.json({ ...status, controlsRevision: websiteControlsRevision() + insetRevision });
 });
 
 app.put('/api/admin/presentations/visibility', requireAdmin, (req, res) => {
@@ -802,6 +821,9 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
       res.status(400).json({ error: 'Choose on or off for presentation settings.' });
       return;
     }
+  }
+  if (body.presentationInset !== undefined && !validInset(body.presentationInset)) {
+    return void res.status(400).json({ error: 'Invalid inset position.' });
   }
   if (body.presentationScale !== undefined && (!Number.isInteger(body.presentationScale) ||
       body.presentationScale < 15 || body.presentationScale > 45)) {

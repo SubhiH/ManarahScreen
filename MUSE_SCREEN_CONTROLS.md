@@ -33,7 +33,7 @@ Add `configure_screen` for admin-only changes without going live. Accept one or 
 | `presentationEnabled` | Boolean. Turns the presentation service on or off, like Admin. Enabling only makes the PC available for talks. The speaker still presses Start. |
 | `presentationVisible` | Boolean. Hide or reveal the active talk while keeping the speaker connected. A reported `null` means there is no active talk. Never send null. Hidden slide turns still work. |
 | `presentationFullScreen` | Boolean. True uses the whole monitor. False restores the regular prayer panels. The camera inset and main view are unchanged. |
-| `presentationOnline` | `"camera"`, `"slides"` or `"monitor"`. Monitor includes prayer times when enabled. Applies during visible presentations, including one already broadcasting. |
+| `presentationOnline` | `"camera"`, `"slides"` or `"monitor"`. Monitor matches the presentation layout and corner preset. Prayer times and custom inset positions always stay local. Applies during visible presentations, including one already broadcasting. |
 | `streamMode` | `"direct"` or `"relay"`. Only send when `routeLocked` is false. Relay must already be set up on the PC. |
 
 **Important for Muse** — “Hide the presentation” means `presentationVisible: false`. Only use `presentationEnabled: false` when asked to disable the feature itself. Hiding, disabling or ending slides returns a live broadcast to **the camera**, even in slides-only mode. Tell the admin before doing that. None of these operations stops streaming. Preferences persist until changed. Visibility belongs to the current talk.

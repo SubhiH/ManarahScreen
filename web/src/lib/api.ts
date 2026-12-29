@@ -22,8 +22,8 @@ async function j<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   publicSettings: () => j<PublicSettings>('/api/settings/public'),
-  cosmeticSettings: (patch: { sidebarPercent?: number; liveMode?: boolean }) =>
-    j<{ sidebarPercent?: number; liveMode?: boolean }>('/api/settings/cosmetic', {
+  cosmeticSettings: (patch: Partial<Pick<PublicSettings, 'sidebarPercent' | 'liveMode' | 'presentationInset'>>) =>
+    j<typeof patch>('/api/settings/cosmetic', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
